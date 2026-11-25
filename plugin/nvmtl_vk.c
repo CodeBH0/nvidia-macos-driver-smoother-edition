@@ -29,6 +29,7 @@
 #include "nvmtl_fetch_copy.h"
 #include "nvmtl_cmd_refusal.h"
 #include "nvmtl_loss.h"
+#include "nvmtl_gpu_boost.h"
 #include "nvmtl_multiview.h"
 #include "nvmtl_caps_query.h"
 #include "nvmtl_sparse_query.h"
@@ -89,6 +90,7 @@ static inline const char *nvmtl_pick_vk(const char *staged, const char *dev) {
  * accelerator), RADV for AMD and ANV for Intel (NMXAccel, the accelerator for the GPUs NMXGPU drives).
  */
 #include <IOKit/IOKitLib.h>
+#include <IOKit/hidsystem/IOHIDParameter.h>
 static uint16_t g_vendor;
 static uint16_t nvmtl_pci_vendor_of(io_service_t accel)
 {
@@ -867,6 +869,9 @@ typedef struct { uint32_t version, surfaceID, plane, pad; uint64_t size_B; } nvm
 static void (*pnvk_stage_import)(const nvmtl_vram_rec *);
 static uint32_t (*pnvk_surface_dirty)(VkDevice, uint32_t, uint32_t);
 static int (*pnvk_sparse)(void);
+static int (*pnvk_interactive_boost)(VkDevice, uint32_t);
+static io_service_t g_boost_hid;
+static struct nvmtl_gpu_boost g_boost;
 
 // Game Mode, live: NVK's nvmtl_nvk_tsg_reprioritise_v1(level, timeslice_us) re-applies the interleave level and timeslice on
 // this process's existing channel groups (level -1 restores what they had). The decision is nvmtl_live_decide; this keeps
@@ -1216,6 +1221,7 @@ static int nvmtl_vk_initialize(void)
             pnvk_sample_depth_image = (VkResult (*)(VkDevice, VkImage, uint32_t *))dlsym(g_lib, "nvmtl_nvk_sample_depth_image_v1");
             pnvk_sparse = (int (*)(void))dlsym(g_lib, "nvmtl_nvk_sparse_bind_v1");
             pnvk_reprio = (int (*)(int, unsigned long))dlsym(g_lib, "nvmtl_nvk_tsg_reprioritise_v1");
+            pnvk_interactive_boost = (int (*)(VkDevice, uint32_t))dlsym(g_lib, "nvmtl_nvk_interactive_boost_v1");
         }
         else { nvlog("vk: %s has no vkGetInstanceProcAddr", NVMTL_ICD_LIB); dlclose(g_lib); g_lib = NULL; }
     } else {
@@ -1706,6 +1712,8 @@ static int nvmtl_vk_initialize(void)
     nvlog("vk: apps-dyn dynamic vertex strides (vkCmdBindVertexBuffers2): %s", pvkCmdBindVertexBuffers2 ? "yes" : "NO — MTLBufferLayoutStrideDynamic pipelines are refused");
     pvkGetDeviceQueue(g_dev, g_qfam, 0, &g_queue);
 
+    if (pnvk_interactive_boost && pnvk_interactive_boost(g_dev, 0))
+        g_boost_hid = IOServiceGetMatchingService(NVMTL_IO_MAIN_PORT, IOServiceMatching("IOHIDSystem"));
     atomic_store(&g_up_ns, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW));
     g_state = 1;
     nvlog("vk: UP in this Metal process — \"%s\" api %u.%u.%u, queue family %u", g_name,
@@ -8587,6 +8595,24 @@ int nvmtl_vk_submit_wait_at(nvk_cmdbuf *c, const char *who)
     const int r = nvmtl_vk_submit_begin_at(c, &f, who);
     return r ? r : nvmtl_vk_submit_finish(&f);
 }
+// Called with nvmtl_submit_mutex held. The registry property contains elapsed time since input.
+static void nvmtl_boost_before_submit(void)
+{
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (!nvmtl_boost_poll_hid(&g_boost, now))
+        return;
+
+    CFTypeRef idle = IORegistryEntryCreateCFProperty(g_boost_hid, CFSTR(kIOHIDIdleTimeKey), kCFAllocatorDefault, 0);
+    int64_t idle_ns;
+    const bool valid = idle && CFGetTypeID(idle) == CFNumberGetTypeID() &&
+        CFNumberGetValue((CFNumberRef)idle, kCFNumberSInt64Type, &idle_ns) && idle_ns >= 0;
+    if (idle) CFRelease(idle);
+    if (!valid || (nvmtl_boost_note_hid(&g_boost, now, (uint64_t)idle_ns) && !pnvk_interactive_boost(g_dev, 1))) {
+        IOObjectRelease(g_boost_hid);
+        g_boost_hid = 0;
+    }
+}
+
 int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
 {
     nvmtl_subwho_note(who, 0);
@@ -8644,6 +8670,8 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
     nvmtl_wit_control(wseq);
     const uint64_t sE = nvmtl_perf_now();
     if (pt[0]) { pt[1] = pt[0] + (sA - pt[0]) + (sD - sC); pt[2] = pt[1] + (sB - sA) + (sE - sD); pt[3] = pt[2] + (sC - sB); }
+    if (g_state == 1 && g_boost_hid)
+        nvmtl_boost_before_submit();
     result = g_state == 1 ? pvkQueueSubmit(g_queue, 1, &si, fence) : VK_ERROR_DEVICE_LOST;
     /* Keep the software sequence in the same order as actual queue submissions.
        A later submit must never acquire an earlier lifetime sequence. */

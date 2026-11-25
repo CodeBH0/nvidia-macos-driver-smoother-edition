@@ -1,13 +1,44 @@
+diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
+index bd81885..0d565eb 100644
+--- a/src/nouveau/vulkan/nvk_device.c
++++ b/src/nouveau/vulkan/nvk_device.c
+@@ -32,6 +32,13 @@
+ VkResult nvmtl_nvk_sample_depth_contract_v1(VkDevice, uint32_t *, uint32_t *);
+ VkResult nvmtl_nvk_sample_depth_image_v1(VkDevice, VkImage, uint32_t *);
+ 
++__attribute__((visibility("default"))) int
++nvmtl_nvk_interactive_boost_v1(VkDevice device, uint32_t level)
++{
++   VK_FROM_HANDLE(nvk_device, dev, device);
++   return dev && dev->nvkmd ? nvkmd_nvrm_interactive_boost(dev->nvkmd, level) : 0;
++}
++
+ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+ nvk_GetDeviceProcAddr(VkDevice device, const char *name)
+ {
+diff --git a/src/nouveau/vulkan/nvkmd/nvkmd.h b/src/nouveau/vulkan/nvkmd/nvkmd.h
+index e1e860c..0ca9e65 100644
+--- a/src/nouveau/vulkan/nvkmd/nvkmd.h
++++ b/src/nouveau/vulkan/nvkmd/nvkmd.h
+@@ -508,6 +508,9 @@ void nvmtl_nvk_stage_import(const struct nvmtl_nvk_share *in);   /* exported: pl
+  * a CPU lock then pages the VRAM off on the copy engine). 0 = the kernel took it (the plugin may skip its copy-out). */
+ uint32_t nvkmd_nvrm_surface_dirty(struct nvkmd_dev *dev, uint32_t surfaceID, uint32_t plane);
+ uint32_t nvmtl_nvk_surface_dirty(VkDevice device, uint32_t surfaceID, uint32_t plane);   /* exported: plugin dlsym */
++/* Level 0 queries support. Levels 1 and 2 request one level and maximum, respectively. */
++int nvkmd_nvrm_interactive_boost(struct nvkmd_dev *dev, uint32_t level);
++int nvmtl_nvk_interactive_boost_v1(VkDevice device, uint32_t level);
+ 
+ /* b72 host-pointer import.
+  * 26.3: out of line in nvkmd.c, like upstream's nvkmd_dev_import_dma_buf, so the mem joins dev->mems. nvkmd_mem_unref
 diff --git a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h
-index 27770bc..6c9cf32 100644
+index 27770bc..b39f206 100644
 --- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h
 +++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h
 @@ -44,12 +44,27 @@ struct nvkmd_nvrm_pdev {
     struct NV2080_CTRL_FB_GET_SEMAPHORE_SURFACE_LAYOUT_PARAMS semSurfLayout;
     uint32_t channelClass;
  
-+   /* Performance boost policy (see nvkmd_nvrm_boost_burst): the mode is fixed when the device is created,
-+    * boostRenewNs is the monotonic time before which a submit does not ask again. */
++   /* A refused request disables the configured mode. boostRenewNs limits burst renewals. */
 +   int boostMode;
 +   uint64_t boostRenewNs;
 +
@@ -17,14 +48,15 @@ index 27770bc..6c9cf32 100644
  
  NVKMD_DECL_SUBCLASS(pdev, nvrm);
  
-+/* NVRM_610_BOOST: how the GPU is kept at full clocks while this process works. */
++/* NVRM_610_BOOST: explicit override for this client's boost requests. */
 +enum {
 +   NVKMD_NVRM_BOOST_OFF,     /* NVRM_610_BOOST=0: never ask, the GPU follows its own idle policy */
-+   NVKMD_NVRM_BOOST_BURST,   /* default: a short lease, renewed by submissions, so an idle GPU drops to low power */
++   NVKMD_NVRM_BOOST_BURST,   /* NVRM_610_BOOST=1: a short lease, renewed by submissions */
 +   NVKMD_NVRM_BOOST_HOLD,    /* NVRM_610_BOOST=hold: one boost for the life of the device (compute-style) */
++   NVKMD_NVRM_BOOST_ADAPTIVE, /* NVRM_610_BOOST=adaptive: WindowServer requests explicit Metal hints */
 +};
 +
-+/* Called on every command submission; asks for full clocks at most once a second and only while work is flowing. */
++/* Called on submission; burst mode asks for full clocks at most once a second. */
 +void nvkmd_nvrm_boost_burst(struct nvkmd_nvrm_pdev *pdev);
 +
  VkResult nvkmd_nvrm_try_create_pdev(struct _drmDevice *drm_device,
@@ -61,20 +93,20 @@ index 27770bc..6c9cf32 100644
  
  static inline void
 diff --git a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c
-index e297f19..1bab1db 100644
+index a922be4..a04d4d6 100644
 --- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c
 +++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c
-@@ -1168,6 +1168,8 @@ nvkmd_nvrm_exec_ctx_flush(struct nvkmd_ctx *_ctx,
+@@ -1207,6 +1207,8 @@ nvkmd_nvrm_exec_ctx_flush(struct nvkmd_ctx *_ctx,
     struct NvRmApi rm;
     nvkmd_nvrm_dev_api_ctl(pdev, &rm);
  
-+   nvkmd_nvrm_boost_burst(pdev);   /* full clocks while work is being submitted, idle clocks when it stops */
++   nvkmd_nvrm_boost_burst(pdev);
 +
     NvNotification *notifiers = ctx->notifier->map;
     NvNotification *submitTokenNotifier = &notifiers[NV_CHANNELGPFIFO_NOTIFICATION_TYPE_WORK_SUBMIT_TOKEN];
     KeplerBControlGPFifo *userD = ctx->userD->map;
 diff --git a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
-index df70c2c..6a6e53b 100644
+index df70c2c..cd00e14 100644
 --- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
 +++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
 @@ -10,6 +10,7 @@
@@ -85,7 +117,38 @@ index df70c2c..6a6e53b 100644
  #include "util/u_memory.h"
  #include "vk_log.h"
  
-@@ -643,17 +644,25 @@ nvkmd_nvrm_create_pdev(struct vk_object_base *log_obj,
+@@ -433,6 +434,30 @@ nvrm_init_shared_mem_sizes(struct nv_device_info *info)
+    }
+ }
+ 
++static int
++nvkmd_nvrm_boost_mode(int value, const char *process)
++{
++   const bool window_server = process && strcmp(process, "WindowServer") == 0;
++
++   switch (value) {
++   case '0':
++      return NVKMD_NVRM_BOOST_OFF;
++   case '1':
++      return NVKMD_NVRM_BOOST_BURST;
++   case 'h':
++   case 'H':
++      return NVKMD_NVRM_BOOST_HOLD;
++   case 'a':
++   case 'A':
++      /* A lease from any client affects the same GPU. Adaptive leaves other
++       * clients on native scaling and reserves hints for the compositor. */
++      return window_server ? NVKMD_NVRM_BOOST_ADAPTIVE : NVKMD_NVRM_BOOST_OFF;
++   default:
++      /* WindowServer keeps submitting even when the desktop is idle. */
++      return window_server ? NVKMD_NVRM_BOOST_OFF : NVKMD_NVRM_BOOST_BURST;
++   }
++}
++
+ static VkResult   /* only nvkmd_nvrm_enum_pdev below calls it (26.3 builds with -Werror=missing-prototypes) */
+ nvkmd_nvrm_create_pdev(struct vk_object_base *log_obj,
+                        enum nvk_debug debug_flags,
+@@ -643,17 +668,19 @@ nvkmd_nvrm_create_pdev(struct vk_object_base *log_obj,
     assert(os_page_size <= UINT32_MAX);
     pdev->base.bind_align_B = os_page_size;
  
@@ -94,16 +157,7 @@ index df70c2c..6a6e53b 100644
 -    * sends BOOST_TO_MAX duration 2 per burst; CUDA sends flags 0x12 (BOOST_TO_MAX | CUDA_YES) INFINITE for the
 -    * context's life and CLEARs at teardown. This is CUDA's shape, per physical device. NVRM_610_BOOST=0 skips it. */
 -   if (nvrm610_on("BOOST")) {
-+   /* Nothing asks the GPU to raise its memory clock by itself: it sat at its 7,001 MHz boot level until a boost was
-+    * requested (14,001 MHz under boost, 206.6 -> 413.6 GB/s). Two shapes exist. Graphics drivers send BOOST_TO_MAX
-+    * with a short duration per burst of work, so an idle GPU falls back to its low-power state. Compute runtimes
-+    * send flags 0x12 (BOOST_TO_MAX | CUDA_YES) with an infinite duration for the context's life. Holding the second
-+    * shape for a display driver kept every GPU at full power while idle, so the default is the first.
-+    * NVRM_610_BOOST: unset or 1 = per burst, hold = for the device's life, 0 = never. */
-+   {
-+      int bv = nvrm610_value("BOOST");
-+      pdev->boostMode = bv == '0' ? NVKMD_NVRM_BOOST_OFF : (bv == 'h' || bv == 'H') ? NVKMD_NVRM_BOOST_HOLD : NVKMD_NVRM_BOOST_BURST;
-+   }
++   pdev->boostMode = nvkmd_nvrm_boost_mode(nvrm610_value("BOOST"), getprogname());
 +   if (pdev->boostMode == NVKMD_NVRM_BOOST_HOLD) {
        NV2080_CTRL_PERF_BOOST_PARAMS bp = {
           .flags = NV2080_CTRL_PERF_BOOST_FLAGS_CMD_BOOST_TO_MAX | (NV2080_CTRL_PERF_BOOST_FLAGS_CUDA_YES << 4),   /* 0x12 */
@@ -111,12 +165,15 @@ index df70c2c..6a6e53b 100644
        };
        NV_STATUS bs = nvRmApiControl(&rm, pdev->hSubdevice, NV2080_CTRL_CMD_PERF_BOOST, &bp, sizeof bp);
        if (nvkmd_nvrm_diag_on()) fprintf(stderr, "nvrm: PERF_BOOST flags 0x%x INFINITE rc 0x%x\n", (unsigned)bp.flags, (unsigned)bs);
++   } else if (pdev->boostMode == NVKMD_NVRM_BOOST_ADAPTIVE) {
++      if (nvkmd_nvrm_diag_on())
++         fprintf(stderr, "nvrm: PERF_BOOST adaptive\n");
 +   } else if (nvkmd_nvrm_diag_on()) {
 +      fprintf(stderr, "nvrm: PERF_BOOST %s\n", pdev->boostMode == NVKMD_NVRM_BOOST_BURST ? "per burst of work" : "off");
     }
  
     /* b72 host-pointer import PROBE: pin ONE page as OS-descriptor memory. VK_EXT_external_memory_host is advertised
-@@ -753,6 +762,42 @@ done:
+@@ -753,6 +780,70 @@ done:
     return result;
  }
  
@@ -129,7 +186,7 @@ index df70c2c..6a6e53b 100644
 +void
 +nvkmd_nvrm_boost_burst(struct nvkmd_nvrm_pdev *pdev)
 +{
-+   if (pdev->boostMode != NVKMD_NVRM_BOOST_BURST)
++   if (__atomic_load_n(&pdev->boostMode, __ATOMIC_RELAXED) != NVKMD_NVRM_BOOST_BURST)
 +      return;
 +
 +   const uint64_t now = os_time_get_nano();
@@ -156,15 +213,43 @@ index df70c2c..6a6e53b 100644
 +   }
 +}
 +
++int
++nvkmd_nvrm_interactive_boost(struct nvkmd_dev *dev, uint32_t level)
++{
++   struct nvkmd_nvrm_pdev *pdev = nvkmd_nvrm_pdev(dev->pdev);
++   if (__atomic_load_n(&pdev->boostMode, __ATOMIC_RELAXED) != NVKMD_NVRM_BOOST_ADAPTIVE ||
++       level > 2)
++      return 0;
++   if (level == 0)
++      return 1;
++
++   const bool boost_max = level == 2;
++   struct NvRmApi rm;
++   nvkmd_nvrm_dev_api_ctl(pdev, &rm);
++   NV2080_CTRL_PERF_BOOST_PARAMS bp = {
++      .flags = boost_max ? NV2080_CTRL_PERF_BOOST_FLAGS_CMD_BOOST_TO_MAX :
++                           NV2080_CTRL_PERF_BOOST_FLAGS_CMD_BOOST_1LEVEL,
++      .duration = boost_max ? 2 : 1,
++   };
++   NV_STATUS status = nvRmApiControl(&rm, pdev->hSubdevice, NV2080_CTRL_CMD_PERF_BOOST, &bp, sizeof bp);
++   if (status == NV_OK)
++      return 1;
++
++   __atomic_store_n(&pdev->boostMode, NVKMD_NVRM_BOOST_OFF, __ATOMIC_RELAXED);
++   if (nvkmd_nvrm_diag_on())
++      fprintf(stderr, "nvrm: PERF_BOOST adaptive request refused (rc 0x%x)\n", (unsigned)status);
++   return 0;
++}
++
  static void
  nvkmd_nvrm_pdev_destroy(struct nvkmd_pdev *_pdev)
  {
-@@ -762,7 +807,7 @@ nvkmd_nvrm_pdev_destroy(struct nvkmd_pdev *_pdev)
+@@ -762,7 +853,7 @@ nvkmd_nvrm_pdev_destroy(struct nvkmd_pdev *_pdev)
  	   struct NvRmApi rm;
  	   nvkmd_nvrm_dev_api_ctl(pdev, &rm);
  
 -	   if (nvrm610_on("BOOST")) {   /* b81: CLEAR the context-life boost (CUDA's teardown shape) */
-+	   if (pdev->boostMode != NVKMD_NVRM_BOOST_OFF) {   /* drop any boost still leased or held */
++	   if (__atomic_load_n(&pdev->boostMode, __ATOMIC_RELAXED) != NVKMD_NVRM_BOOST_OFF) {   /* drop any boost still leased or held */
  	      NV2080_CTRL_PERF_BOOST_PARAMS bp = { .flags = NV2080_CTRL_PERF_BOOST_FLAGS_CMD_CLEAR, .duration = 0 };
  	      nvRmApiControl(&rm, pdev->hSubdevice, NV2080_CTRL_CMD_PERF_BOOST, &bp, sizeof bp);
  	   }
