@@ -79,7 +79,7 @@ static uint64_t g_now;
 static uint64_t os_time_get_nano(void) { return g_now; }
 static bool nvkmd_nvrm_diag_on(void) { return false; }
 static void nvkmd_nvrm_dev_api_ctl(struct nvkmd_nvrm_pdev *p, struct NvRmApi *rm) { rm->fd = p->ctlFd; rm->hClient = p->hClient; }
-static int g_calls, g_bad; static unsigned g_flags, g_dur; static NV_STATUS g_rc;
+static int g_calls, g_bad; static unsigned g_flags, g_dur; static NV_STATUS g_rc; static int g_refuse_1level;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static NV_STATUS nvRmApiControl(struct NvRmApi *rm, NvHandle h, NvU32 cmd, void *p, NvU32 n)
 {
@@ -88,11 +88,13 @@ static NV_STATUS nvRmApiControl(struct NvRmApi *rm, NvHandle h, NvU32 cmd, void 
     g_calls++; g_flags = bp->flags; g_dur = bp->duration;
     if (cmd != NV2080_CTRL_CMD_PERF_BOOST || n != sizeof *bp) g_bad++;
     pthread_mutex_unlock(&g_mu);
+    /* a card that knows only BOOST_TO_MAX (Ada returns INVALID_ARGUMENT for 1LEVEL) */
+    if (g_refuse_1level && bp->flags == NV2080_CTRL_PERF_BOOST_FLAGS_CMD_BOOST_1LEVEL) return 0x1f;
     return g_rc;
 }
 ''' + mode.group(0) + func + adaptive.group(0) + r'''
 static struct nvkmd_nvrm_pdev P;
-static void reset(int mode) { P.boostMode = mode; P.boostRenewNs = 0; g_calls = 0; g_rc = NV_OK; g_now = 1000000000ull; }
+static void reset(int mode) { P.boostMode = mode; P.boostRenewNs = 0; g_calls = 0; g_rc = NV_OK; g_refuse_1level = 0; g_now = 1000000000ull; }
 static void *hammer(void *a) { for (int i = 0; i < 20000; i++) nvkmd_nvrm_boost_burst(&P); return a; }
 int main(void)
 {
@@ -179,7 +181,12 @@ int main(void)
     const bool after_submit_gap = nvmtl_boost_note_hid(&policy, 6 * S, MS);
     printf("adaptive_resume %d %d %d\n", quiet, next_interaction, after_submit_gap);
 
-    g_rc = 0x56;
+    /* one level is refused by this card: the same hint retries as a one-second maximum lease */
+    reset(ws_mode); g_refuse_1level = 1;
+    const int fallback = nvkmd_nvrm_interactive_boost(&dev, 1);
+    printf("adaptive_1level_fallback %d %d %u %u %d\n", fallback, P.boostMode, g_flags, g_dur, g_calls);
+
+    reset(ws_mode); g_rc = 0x56;
     const int refused = nvkmd_nvrm_interactive_boost(&dev, 1);
     const int after_refusal = nvkmd_nvrm_interactive_boost(&dev, 1);
     printf("adaptive_refused %d %d %d %d\n", refused, after_refusal, P.boostMode, g_calls);
@@ -229,7 +236,9 @@ with tempfile.TemporaryDirectory() as d:
               v["adaptive_drag"] == ["0", "0", "0"])
         check("fresh input rearms after sampled inactivity or a gap in submissions",
               v["adaptive_resume"] == ["0", "1", "1"])
-        check("adaptive requests stop after an RM refusal", v["adaptive_refused"] == ["0", "0", "0", "2"])
+        check("a refused one-level hint retries as a one-second maximum lease and stays adaptive",
+              v["adaptive_1level_fallback"] == ["1", "3", "2", "1", "2"], " ".join(v["adaptive_1level_fallback"]))
+        check("adaptive requests stop after both one-level and maximum are refused", v["adaptive_refused"] == ["0", "0", "0", "2"])
 
 print(f"{fails} failed" if fails else "all passed")
 sys.exit(1 if fails else 0)

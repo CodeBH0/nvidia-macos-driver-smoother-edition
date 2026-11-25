@@ -34,7 +34,7 @@ diff --git a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h b/src/nouveau/vulkan/nvk
 index 27770bc..b39f206 100644
 --- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h
 +++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h
-@@ -44,12 +44,27 @@ struct nvkmd_nvrm_pdev {
+@@ -44,12 +44,27 @@
     struct NV2080_CTRL_FB_GET_SEMAPHORE_SURFACE_LAYOUT_PARAMS semSurfLayout;
     uint32_t channelClass;
  
@@ -62,7 +62,7 @@ index 27770bc..b39f206 100644
  VkResult nvkmd_nvrm_try_create_pdev(struct _drmDevice *drm_device,
                                         struct vk_object_base *log_obj,
                                         enum nvk_debug debug_flags,
-@@ -270,8 +285,8 @@ VkResult nvkmd_nvrm_sync_cpu_wait(struct vk_sync *sync, uint64_t wait_value,
+@@ -270,8 +285,8 @@
  
  
  /* b81: NVRM_610_<ITEM>=0 turns one recipe item back to the b80 shape (TSG PREEMPT LGPROMO ZCULL USERMODE BOOST CECHAN) */
@@ -73,7 +73,14 @@ index 27770bc..b39f206 100644
  {
     char k[64];
     snprintf(k, sizeof k, "NVRM_610_%s", item);
-@@ -291,10 +306,16 @@ nvrm610_on(const char *item)
+@@ -286,17 +301,24 @@
+          FILE *f = fopen("/Library/GPUBundles/nvmtl/nvrm610.conf", "r");
+          if (f) { size_t n = fread(conf, 1, sizeof conf - 1, f); conf[n] = 0; fclose(f); }
+       }
+-      char key[80]; snprintf(key, sizeof key, "%s=", item);
++      char key[96]; snprintf(key, sizeof key, "NVRM_610_%s=", item);
+       const char *hit = strstr(conf, key);
++      if (!hit) { snprintf(key, sizeof key, "%s=", item); hit = strstr(conf, key); }
        if (hit && (hit == conf || hit[-1] == '\n')) {
           char v = hit[strlen(key)];
           fprintf(stderr, "nvrm: 610 %s=%c (nvrm610.conf)\n", item, v);
@@ -83,15 +90,18 @@ index 27770bc..b39f206 100644
     }
 -   return !(e && e[0] == '0');
 +   return e ? (unsigned char)e[0] : -1;   /* -1: not set anywhere */
-+}
-+
+ }
+ 
 +static inline bool
 +nvrm610_on(const char *item)
 +{
 +   return nvrm610_value(item) != '0';
- }
- 
++}
++
  static inline void
+ nvkmd_nvrm_dev_api_ctl(struct nvkmd_nvrm_pdev *pdev, struct NvRmApi *rm)
+ {
+
 diff --git a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c
 index a922be4..a04d4d6 100644
 --- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c
@@ -173,7 +183,7 @@ index df70c2c..cd00e14 100644
     }
  
     /* b72 host-pointer import PROBE: pin ONE page as OS-descriptor memory. VK_EXT_external_memory_host is advertised
-@@ -753,6 +780,70 @@ done:
+@@ -753,6 +780,78 @@ done:
     return result;
  }
  
@@ -232,6 +242,14 @@ index df70c2c..cd00e14 100644
 +      .duration = boost_max ? 2 : 1,
 +   };
 +   NV_STATUS status = nvRmApiControl(&rm, pdev->hSubdevice, NV2080_CTRL_CMD_PERF_BOOST, &bp, sizeof bp);
++
++   if (status != NV_OK && !boost_max) {
++      /* 1LEVEL is not accepted on every GPU (Ada returns INVALID_ARGUMENT); a one-second TO_MAX
++       * lease is still a bounded hint, not a hold, so retry this request and later level-1 ones. */
++      bp.flags = NV2080_CTRL_PERF_BOOST_FLAGS_CMD_BOOST_TO_MAX;
++      bp.duration = 1;
++      status = nvRmApiControl(&rm, pdev->hSubdevice, NV2080_CTRL_CMD_PERF_BOOST, &bp, sizeof bp);
++   }
 +   if (status == NV_OK)
 +      return 1;
 +
