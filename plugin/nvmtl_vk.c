@@ -323,6 +323,7 @@ static void nvmtl_vw_tic_note(const void *view);   /* the view's descriptor indi
 static void nvmtl_tabshadow_tick(void);              /* the GPU-side shadow of NVK's image table, every few submits and at every table growth */
 static void nvmtl_vw_note_died(const void *view);
 static void nvmtl_buffer_grace_reap(void);
+static void nvmtl_dlss_grace_reap(void);
 static void nvmtl_fx_note_buffer_gone(nvk_buffer *b, uint32_t where);
 static __thread const char *t_fx_dying;   // the label the next image death on this thread is recorded under
 void nvmtl_vk_image_dying_label(const char *label) { t_fx_dying = label; }
@@ -339,57 +340,116 @@ static int nvmtl_image_grace_on(void)
         if (on) nvlog("vk: dead images are released only after the submits in flight at their death complete (NVMTL_IMAGE_GRACE=1)"); }
     return on;
 }
+#define NVMTL_GRACE_MAX_HELD 64
+#define NVMTL_GRACE_MAX_PENDING 8
 typedef struct nvmtl_grace_img { nvk_image img; void *bufview, *alias; uint64_t seq; struct nvmtl_grace_img *next; } nvmtl_grace_img;
 static pthread_mutex_t g_grace_lock = PTHREAD_MUTEX_INITIALIZER;
-static nvmtl_grace_img *g_grace_head, *g_grace_tail; static uint64_t g_grace_n, g_grace_reaped, g_cmd_finished_seq;
+static nvmtl_grace_img *g_grace_head, *g_grace_tail; static _Atomic uint64_t g_grace_n; static uint64_t g_grace_reaped, g_cmd_finished_seq;
 static void nvmtl_vk_image_destroy_now(nvk_image *i);
 static void nvmtl_dlss_views_drop(VkImage img);   // DLSS Super Resolution section, near the end
-/* The lifetime horizon and all changes to its counts share g_grace_lock.
-   Diagnostic readers may read the atomic counts without that lock. Queue sequence
-   allocation additionally remains inside the queue submission critical section. */
+/* The lifetime horizon and all changes to its counts share g_grace_lock when IMAGE_GRACE=1.
+   When IMAGE_GRACE=0, cmd counters use lockless atomics. */
 static uint64_t nvmtl_life_begin(void)
 {
+    if (!nvmtl_image_grace_on())
+        return atomic_fetch_add_explicit(&g_cmd_begun, 1, memory_order_relaxed) + 1;
     pthread_mutex_lock(&g_grace_lock);
-    uint64_t id = ++g_cmd_begun;
+    uint64_t id = atomic_fetch_add_explicit(&g_cmd_begun, 1, memory_order_relaxed) + 1;
     pthread_mutex_unlock(&g_grace_lock);
     return id;
 }
 static void nvmtl_life_abandon(void)
 {
-    pthread_mutex_lock(&g_grace_lock); ++g_cmd_abandoned; pthread_mutex_unlock(&g_grace_lock);
+    if (!nvmtl_image_grace_on()) {
+        atomic_fetch_add_explicit(&g_cmd_abandoned, 1, memory_order_relaxed);
+        return;
+    }
+    pthread_mutex_lock(&g_grace_lock);
+    atomic_fetch_add_explicit(&g_cmd_abandoned, 1, memory_order_relaxed);
+    pthread_mutex_unlock(&g_grace_lock);
 }
 static uint64_t nvmtl_life_submit(void)
 {
+    if (!nvmtl_image_grace_on())
+        return atomic_fetch_add_explicit(&g_cmd_submitted, 1, memory_order_acq_rel) + 1;
     pthread_mutex_lock(&g_grace_lock);
-    uint64_t id = ++g_cmd_submitted;
+    uint64_t id = atomic_fetch_add_explicit(&g_cmd_submitted, 1, memory_order_acq_rel) + 1;
     pthread_mutex_unlock(&g_grace_lock);
     return id;
 }
 
-// The submit a dead resource must outlive: every submit in flight at its death AND every command buffer already begun
-// but not yet submitted - a command buffer records the handle, is committed after the app released the resource, and
-// only then reads the slot. Pending command buffers submit after the ones in flight, so the bound is the count begun
-// less the abandoned ones; a bound too high only holds the release a little longer.
+// The submit a dead resource must outlive: every submit in flight at its death plus bounded pending CBs.
+// Capping pending prevents an unsubmitted CB from pinning dead images forever.
 static uint64_t nvmtl_grace_seq_locked(void)
 {
-    const uint64_t pending = g_cmd_begun > g_cmd_submitted + g_cmd_abandoned ? g_cmd_begun - g_cmd_submitted - g_cmd_abandoned : 0;
-    return g_cmd_submitted + pending;
+    const uint64_t begun = atomic_load_explicit(&g_cmd_begun, memory_order_relaxed);
+    const uint64_t sub = atomic_load_explicit(&g_cmd_submitted, memory_order_relaxed);
+    const uint64_t abn = atomic_load_explicit(&g_cmd_abandoned, memory_order_relaxed);
+    uint64_t pending = begun > sub + abn ? begun - sub - abn : 0;
+    if (pending > NVMTL_GRACE_MAX_PENDING) pending = NVMTL_GRACE_MAX_PENDING;
+    return sub + pending;
 }
 static void nvmtl_vk_texel_view_destroy_now(void *alias, void *view);
-static void nvmtl_image_grace_reap(void)
+static void nvmtl_grace_destroy_list(nvmtl_grace_img *due)
 {
-    nvmtl_grace_img *due = NULL, **tail = &due; uint64_t n = 0;
+    while (due) {
+        nvmtl_grace_img *e = due; due = e->next;
+        if (e->bufview || e->alias) nvmtl_vk_texel_view_destroy_now(e->alias, e->bufview);
+        else nvmtl_vk_image_destroy_now(&e->img);
+        free(e);
+    }
+}
+static int nvmtl_image_grace_enqueue(const nvk_image *img, void *bufview, void *alias)
+{
+    nvmtl_grace_img *due = NULL, **tail = &due;
     pthread_mutex_lock(&g_grace_lock);
-    while (g_grace_head && g_grace_head->seq <= g_cmd_finished_seq) {
-        nvmtl_grace_img *e = g_grace_head; g_grace_head = e->next; if (!g_grace_head) g_grace_tail = NULL;
-        e->next = NULL; *tail = e; tail = &e->next; g_grace_n--; g_grace_reaped++; n++;
+    const uint64_t seq = nvmtl_grace_seq_locked();
+    const uint64_t fin = __atomic_load_n(&g_cmd_finished_seq, __ATOMIC_ACQUIRE);
+    if (seq <= fin) {
+        pthread_mutex_unlock(&g_grace_lock);
+        return 0;
+    }
+    nvmtl_grace_img *e = calloc(1, sizeof *e);
+    if (!e) {
+        pthread_mutex_unlock(&g_grace_lock);
+        return 0;
+    }
+    if (img) e->img = *img;
+    e->bufview = bufview; e->alias = alias; e->seq = seq;
+    if (g_grace_tail) g_grace_tail->next = e; else g_grace_head = e;
+    g_grace_tail = e;
+    atomic_fetch_add_explicit(&g_grace_n, 1, memory_order_relaxed);
+    const uint64_t sub = atomic_load_explicit(&g_cmd_submitted, memory_order_relaxed);
+    const uint64_t horizon = (fin >= sub) ? sub : fin;
+    while (g_grace_head && g_grace_head != e &&
+           (g_grace_head->seq <= horizon || atomic_load_explicit(&g_grace_n, memory_order_relaxed) > NVMTL_GRACE_MAX_HELD)) {
+        nvmtl_grace_img *old = g_grace_head;
+        g_grace_head = old->next; if (!g_grace_head) g_grace_tail = NULL;
+        old->next = NULL; *tail = old; tail = &old->next;
+        atomic_fetch_sub_explicit(&g_grace_n, 1, memory_order_relaxed);
+        g_grace_reaped++;
     }
     pthread_mutex_unlock(&g_grace_lock);
-    while (due) { nvmtl_grace_img *e = due; due = e->next;
-                  if (e->bufview || e->alias) nvmtl_vk_texel_view_destroy_now(e->alias, e->bufview);
-                  else nvmtl_vk_image_destroy_now(&e->img);
-                  free(e); }
-    if (n && (g_grace_reaped & 0xFFF) < n) nvlog("vk: image grace: %llu dead images released so far, %llu still held", (unsigned long long)g_grace_reaped, (unsigned long long)g_grace_n);
+    nvmtl_grace_destroy_list(due);
+    return 1;
+}
+static void nvmtl_image_grace_reap(void)
+{
+    if (!atomic_load_explicit(&g_grace_n, memory_order_acquire)) return;
+    nvmtl_grace_img *due = NULL, **tail = &due; uint64_t n = 0;
+    pthread_mutex_lock(&g_grace_lock);
+    const uint64_t fin = __atomic_load_n(&g_cmd_finished_seq, __ATOMIC_ACQUIRE);
+    const uint64_t sub = atomic_load_explicit(&g_cmd_submitted, memory_order_relaxed);
+    const uint64_t horizon = (fin >= sub) ? sub : fin;
+    while (g_grace_head && (g_grace_head->seq <= horizon || (atomic_load_explicit(&g_grace_n, memory_order_relaxed) > NVMTL_GRACE_MAX_HELD && g_grace_head->seq <= sub))) {
+        nvmtl_grace_img *e = g_grace_head; g_grace_head = e->next; if (!g_grace_head) g_grace_tail = NULL;
+        e->next = NULL; *tail = e; tail = &e->next;
+        atomic_fetch_sub_explicit(&g_grace_n, 1, memory_order_relaxed);
+        g_grace_reaped++; n++;
+    }
+    pthread_mutex_unlock(&g_grace_lock);
+    nvmtl_grace_destroy_list(due);
+    if (n && (g_grace_reaped & 0xFFF) < n) nvlog("vk: image grace: %llu dead images released so far, %llu still held", (unsigned long long)g_grace_reaped, (unsigned long long)atomic_load_explicit(&g_grace_n, memory_order_relaxed));
 }
 void nvmtl_vk_cmd_counts(uint64_t *begun, uint64_t *submitted, uint64_t *abandoned)
 {
@@ -4056,8 +4116,17 @@ static int nvmtl_dwit_ready(void)
 static int nvmtl_order_barrier_on(void)
 {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("NVMTL_NO_ORDER_BARRIER"); on = !(e && e[0] == '1');
-        nvlog("vk: ordering barrier after every compute dispatch and render pass %s", on ? "ON" : "OFF (NVMTL_NO_ORDER_BARRIER=1)"); }
+    if (on < 0) {
+        const char *e = getenv("NVMTL_NO_ORDER_BARRIER");
+        const char *ws = getenv("NVMTL_ORDER_BARRIER_WS");
+        const char *me = getprogname();
+        const int is_ws = me && !strcmp(me, "WindowServer");
+        if (e && e[0] == '1') on = 0;
+        else if (is_ws) on = (ws && ws[0] == '1') ? 1 : 0;
+        else on = 1;
+        nvlog("vk: ordering barrier after every compute dispatch and render pass %s",
+              on ? "ON" : is_ws ? "OFF in WindowServer (NVMTL_ORDER_BARRIER_WS=1 re-enables)" : "OFF (NVMTL_NO_ORDER_BARRIER=1)");
+    }
     return on;
 }
 static void nvmtl_order_barrier(nvk_cmdbuf *c)
@@ -4258,6 +4327,40 @@ static int nvmtl_spirv_uses_set(const void *code, size_t words, uint32_t set)
     return 0;
 }
 
+#define NVMTL_DESC_FREE_CAP 512
+static nvk_setref g_desc_free[2][NVMTL_DESC_FREE_CAP];
+static unsigned   g_desc_nfree[2];
+static int nvmtl_desc_recycle_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("NVMTL_DESC_RECYCLE"); on = !(e && e[0] == '0'); }
+    return on;
+}
+static void nvmtl_desc_release_locked(const nvk_setref *refs, unsigned n, int recycle)
+{
+    const int can = recycle && g_state == 1 && nvmtl_desc_recycle_on();
+    VkDescriptorPool cur_pool = VK_NULL_HANDLE;
+    VkDescriptorSet run[256];
+    unsigned nrun = 0;
+    for (unsigned i = 0; i < n; i++) {
+        if (can && (refs[i].kind == 1u || refs[i].kind == 2u)) {
+            const unsigned gl = refs[i].kind - 1u;
+            if (g_desc_nfree[gl] < NVMTL_DESC_FREE_CAP) {
+                g_desc_free[gl][g_desc_nfree[gl]++] = refs[i];
+                continue;
+            }
+        }
+        VkDescriptorPool p = (VkDescriptorPool)refs[i].pool;
+        if (nrun && (p != cur_pool || nrun == 256)) {
+            pvkFreeDescriptorSets(g_dev, cur_pool, nrun, run);
+            nrun = 0;
+        }
+        cur_pool = p;
+        run[nrun++] = (VkDescriptorSet)refs[i].set;
+    }
+    if (nrun) pvkFreeDescriptorSets(g_dev, cur_pool, nrun, run);
+}
+
 #define NVMTL_DESC_BATCH_MAX 32
 static unsigned nvmtl_desc_batch(void)
 {
@@ -4291,60 +4394,69 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
     VkDescriptorSet set = VK_NULL_HANDLE; VkDescriptorPool pool = VK_NULL_HANDLE;
     VkResult r = VK_ERROR_OUT_OF_POOL_MEMORY;
     const unsigned gl = uniform != NULL;
+    const unsigned kind = gl ? 2u : 1u;
     if (c->ndcache && c->dcache_gl_uniform != gl) {
-        VkDescriptorSet back[NVMTL_DESC_BATCH_MAX];
-        for (unsigned k = 0; k < c->ndcache; k++) back[k] = (VkDescriptorSet)c->dcache[k];
         pthread_mutex_lock(&g_desc_lock);
-        pvkFreeDescriptorSets(g_dev, (VkDescriptorPool)c->dcachepool, c->ndcache, back);
+        nvmtl_desc_release_locked(c->dcache, c->ndcache, 1);
         pthread_mutex_unlock(&g_desc_lock);
-        c->ndcache = 0; c->dcachepool = NULL;
+        c->ndcache = 0;
     }
     if (c->ndcache) {
-        set = (VkDescriptorSet)c->dcache[--c->ndcache];
-        pool = (VkDescriptorPool)c->dcachepool;
+        nvk_setref ref = c->dcache[--c->ndcache];
+        set = (VkDescriptorSet)ref.set;
+        pool = (VkDescriptorPool)ref.pool;
         r = VK_SUCCESS;
         if (c->nsets == c->capsets) {
             unsigned cap = c->capsets ? c->capsets * 2 : 64;
             nvk_setref *grown = (nvk_setref *)realloc(c->sets, cap * sizeof *grown);
             if (grown) { c->sets = grown; c->capsets = cap; }
-            else { c->dcache[c->ndcache++] = (void *)set; c->skipped++; return VK_NULL_HANDLE; }
+            else { c->dcache[c->ndcache++] = ref; c->skipped++; return VK_NULL_HANDLE; }
         }
     } else {
         pthread_mutex_lock(&g_desc_lock);
         if (ensure_descriptors_locked()) { pthread_mutex_unlock(&g_desc_lock); c->skipped++; return VK_NULL_HANDLE; }
         unsigned n = nvmtl_desc_batch();
-        VkDescriptorSetLayout ls[NVMTL_DESC_BATCH_MAX];
-        VkDescriptorSet got[NVMTL_DESC_BATCH_MAX];
-        for (unsigned k = 0; k < NVMTL_DESC_BATCH_MAX; k++) ls[k] = gl ? g_glUniformLayout : g_setLayout;
-        for (;;) {
-            r = VK_ERROR_OUT_OF_POOL_MEMORY;
-            for (unsigned k = g_ndescPools; k-- > 0 && r != VK_SUCCESS;) {
-                VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, g_descPools[k], n, ls };
-                pool = g_descPools[k]; r = pvkAllocateDescriptorSets(g_dev, &ai, got);
+        if (nvmtl_desc_recycle_on() && g_desc_nfree[gl]) {
+            unsigned take = g_desc_nfree[gl] < n ? g_desc_nfree[gl] : n;
+            nvk_setref first = g_desc_free[gl][--g_desc_nfree[gl]];
+            set = (VkDescriptorSet)first.set;
+            pool = (VkDescriptorPool)first.pool;
+            c->dcache_gl_uniform = gl;
+            for (unsigned k = 1; k < take; k++) c->dcache[c->ndcache++] = g_desc_free[gl][--g_desc_nfree[gl]];
+            r = VK_SUCCESS;
+        } else {
+            VkDescriptorSetLayout ls[NVMTL_DESC_BATCH_MAX];
+            VkDescriptorSet got[NVMTL_DESC_BATCH_MAX];
+            for (unsigned k = 0; k < NVMTL_DESC_BATCH_MAX; k++) ls[k] = gl ? g_glUniformLayout : g_setLayout;
+            for (;;) {
+                r = VK_ERROR_OUT_OF_POOL_MEMORY;
+                for (unsigned k = g_ndescPools; k-- > 0 && r != VK_SUCCESS;) {
+                    VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, g_descPools[k], n, ls };
+                    pool = g_descPools[k]; r = pvkAllocateDescriptorSets(g_dev, &ai, got);
+                }
+                if (r != VK_SUCCESS && nvmtl_desc_pool_open() == 0) {
+                    VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, g_descPools[g_ndescPools - 1], n, ls };
+                    pool = g_descPools[g_ndescPools - 1]; r = pvkAllocateDescriptorSets(g_dev, &ai, got);
+                }
+                if (r == VK_SUCCESS || n == 1) break;
+                n = 1;
             }
-            if (r != VK_SUCCESS && nvmtl_desc_pool_open() == 0) {
-                VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, g_descPools[g_ndescPools - 1], n, ls };
-                pool = g_descPools[g_ndescPools - 1]; r = pvkAllocateDescriptorSets(g_dev, &ai, got);
+            if (r == VK_SUCCESS) {
+                set = got[0];
+                c->dcache_gl_uniform = gl;
+                for (unsigned k = 1; k < n; k++) c->dcache[c->ndcache++] = (nvk_setref){ (void *)pool, (void *)got[k], kind };
             }
-            if (r == VK_SUCCESS || n == 1) break;
-            n = 1;
-        }
-        if (r == VK_SUCCESS) {
-            set = got[0];
-            c->dcachepool = (void *)pool; c->dcache_gl_uniform = gl;
-            for (unsigned k = 1; k < n; k++) c->dcache[c->ndcache++] = (void *)got[k];
         }
         if (r == VK_SUCCESS && c->nsets == c->capsets) {
             unsigned cap = c->capsets ? c->capsets * 2 : 64;
             nvk_setref *grown = (nvk_setref *)realloc(c->sets, cap * sizeof *grown);
             if (grown) { c->sets = grown; c->capsets = cap; }
             else {
-                pvkFreeDescriptorSets(g_dev, pool, 1, &set);
+                nvk_setref one = { (void *)pool, (void *)set, kind };
+                nvmtl_desc_release_locked(&one, 1, 1);
                 if (c->ndcache) {
-                    VkDescriptorSet back[NVMTL_DESC_BATCH_MAX];
-                    for (unsigned k = 0; k < c->ndcache; k++) back[k] = (VkDescriptorSet)c->dcache[k];
-                    pvkFreeDescriptorSets(g_dev, pool, c->ndcache, back);
-                    c->ndcache = 0; c->dcachepool = NULL;
+                    nvmtl_desc_release_locked(c->dcache, c->ndcache, 1);
+                    c->ndcache = 0;
                 }
                 r = VK_ERROR_OUT_OF_HOST_MEMORY;
             }
@@ -4355,7 +4467,7 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
         nvlog("vk: descriptor set allocation FAILED (%d) with %u pools — this draw is SKIPPED, not recorded blind", r, g_ndescPools);
         c->skipped++; return VK_NULL_HANDLE;
     }
-    c->sets[c->nsets++] = (nvk_setref){ pool, set };
+    c->sets[c->nsets++] = (nvk_setref){ pool, set, kind };
     VkWriteDescriptorSet w[NVMTL_NBIND + 1];
     VkCopyDescriptorSet cp[NVMTL_NBIND]; uint32_t ncp = 0;
     if (!from) copym = NULL;
@@ -4757,7 +4869,7 @@ static VkDescriptorSet nvmtl_fetch_set_make(nvk_cmdbuf *c, uint32_t mask)
         if (!grown) { pthread_mutex_lock(&g_desc_lock); pvkFreeDescriptorSets(g_dev, pool, 1, &set); pthread_mutex_unlock(&g_desc_lock); return VK_NULL_HANDLE; }
         c->sets = grown; c->capsets = cap;
     }
-    c->sets[c->nsets++] = (nvk_setref){ pool, set };   // freed with the command buffer's other sets
+    c->sets[c->nsets++] = (nvk_setref){ pool, set, 0u };   // freed with the command buffer's other sets
     VkDescriptorImageInfo ii[NVMTL_NCOL]; VkWriteDescriptorSet w[NVMTL_NCOL]; uint32_t nw = 0;
     for (uint32_t i = 0; i < NVMTL_NCOL; i++) {
         if (!(mask & (1u << i))) continue;
@@ -4936,7 +5048,7 @@ static VkDescriptorSet nvmtl_fcopy_set(nvk_cmdbuf *c, uint32_t mask)
         if (!grown) { pthread_mutex_lock(&g_desc_lock); pvkFreeDescriptorSets(g_dev, pool, 1, &set); pthread_mutex_unlock(&g_desc_lock); return VK_NULL_HANDLE; }
         c->sets = grown; c->capsets = cap;
     }
-    c->sets[c->nsets++] = (nvk_setref){ pool, set };
+    c->sets[c->nsets++] = (nvk_setref){ pool, set, 0u };
     VkDescriptorImageInfo ii[NVMTL_NCOL]; VkWriteDescriptorSet w[NVMTL_NCOL]; uint32_t nw = 0;
     for (uint32_t i = 0; i < NVMTL_NCOL; i++) {
         if (!(mask & (1u << i))) continue;
@@ -7237,12 +7349,14 @@ static long double nvmtl_tick_delta(uint64_t value, uint64_t anchor, unsigned bi
 void nvmtl_vk_clock_refresh(void)
 {
     if (g_state != 1 || !pvkGetCalibratedTimestampsEXT || !g_timestamp_bits) return;
+    static uint64_t g_gpu_clock_last_try;
     pthread_mutex_lock(&g_gpu_clock_lock);
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    if (g_gpu_clock.valid && now >= g_gpu_clock.uptime_ns &&
-        now - g_gpu_clock.uptime_ns < 1000000000ull) {
+    if ((g_gpu_clock.valid && now >= g_gpu_clock.uptime_ns && now - g_gpu_clock.uptime_ns < 1000000000ull) ||
+        (!g_gpu_clock.valid && g_gpu_clock_last_try && now >= g_gpu_clock_last_try && now - g_gpu_clock_last_try < 2000000000ull)) {
         pthread_mutex_unlock(&g_gpu_clock_lock); return;
     }
+    g_gpu_clock_last_try = now;
     nvmtl_gpu_clock best = {0}, previous = {0};
     unsigned advancing = 0;
     VkCalibratedTimestampInfoEXT info = { VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_EXT, NULL, VK_TIME_DOMAIN_DEVICE_EXT };
@@ -8275,28 +8389,20 @@ static void nvmtl_cmd_retire(nvk_cmdbuf *c)
     free(c->fbs); c->fbs = NULL; c->nfb = c->capfb = 0; c->fb = NULL;
     for (unsigned i = 0; i < c->nrv; i++) pvkDestroyImageView(g_dev, (VkImageView)c->rvs[i], NULL);
     free(c->rvs); c->rvs = NULL; c->nrv = c->caprv = 0;
-    if (c->ndcache) {
+    const int keep = nvmtl_keep_verdict(c->wseq);
+    if (c->ndcache || c->nsets) {
         pthread_mutex_lock(&g_desc_lock);
-        VkDescriptorSet back[NVMTL_DESC_BATCH_MAX];
-        for (unsigned i = 0; i < c->ndcache && i < NVMTL_DESC_BATCH_MAX; i++) back[i] = (VkDescriptorSet)c->dcache[i];
-        pvkFreeDescriptorSets(g_dev, (VkDescriptorPool)c->dcachepool, c->ndcache, back);
-        pthread_mutex_unlock(&g_desc_lock);
-        c->ndcache = 0; c->dcachepool = NULL;
-    }
-    if (c->nsets) {
-        pthread_mutex_lock(&g_desc_lock);
-        for (unsigned i = 0; i < c->nsets;) {
-            VkDescriptorPool p = (VkDescriptorPool)c->sets[i].pool; VkDescriptorSet run[256]; unsigned n = 0;
-            while (i < c->nsets && c->sets[i].pool == (void *)p && n < 256) run[n++] = (VkDescriptorSet)c->sets[i++].set;
-            pvkFreeDescriptorSets(g_dev, p, n, run);
+        if (c->ndcache) {
+            nvmtl_desc_release_locked(c->dcache, c->ndcache, 1);
+            c->ndcache = 0;
         }
+        if (c->nsets) nvmtl_desc_release_locked(c->sets, c->nsets, keep > 0);
         pthread_mutex_unlock(&g_desc_lock);
     }
     free(c->sets); c->sets = NULL; c->nsets = c->capsets = 0; c->nobind = 0; c->skipped = 0;
     c->fetch_last_set = NULL;   // freed with the sets above
     free(c->table); c->table = NULL;
     nvmtl_address_page *page = c->address_pages;
-    const int keep = nvmtl_keep_verdict(c->wseq);
     // A page is reused or destroyed only once the queue has completed the highest submit that referenced it
     // (nvmtl_page_life.h). On the ordinary path that is this command buffer's own submit, already completed by the
     // fence wait above, so the page goes straight on; a page a later submit still reads cools until that completes.
@@ -8570,9 +8676,19 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
     }
     // Every submit up to this one has completed (one in-order queue): dead images whose last possible reader was
     // among them can go now (NVMTL_IMAGE_GRACE).
-    if (c->fx_seq) { pthread_mutex_lock(&g_grace_lock); if (c->fx_seq > g_cmd_finished_seq) __atomic_store_n(&g_cmd_finished_seq, c->fx_seq, __ATOMIC_RELEASE); pthread_mutex_unlock(&g_grace_lock);
-                     nvmtl_image_grace_reap(); nvmtl_page_cool_reap(); nvmtl_buffer_grace_reap(); nvmtl_slot_drop_reap();
-                     nvmtl_tabshadow_tick(); }
+    if (c->fx_seq) {
+        if (nvmtl_image_grace_on() || atomic_load_explicit(&g_grace_n, memory_order_acquire)) {
+            pthread_mutex_lock(&g_grace_lock);
+            if (c->fx_seq > g_cmd_finished_seq) __atomic_store_n(&g_cmd_finished_seq, c->fx_seq, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&g_grace_lock);
+            nvmtl_image_grace_reap();
+        } else {
+            uint64_t prev = __atomic_load_n(&g_cmd_finished_seq, __ATOMIC_ACQUIRE);
+            while (c->fx_seq > prev && !__atomic_compare_exchange_n(&g_cmd_finished_seq, &prev, c->fx_seq, 1, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {}
+        }
+        nvmtl_page_cool_reap(); nvmtl_buffer_grace_reap(); nvmtl_dlss_grace_reap(); nvmtl_slot_drop_reap();
+        nvmtl_tabshadow_tick();
+    }
     if (c->wseq && c->wseq != NVMTL_WSEQ_BLIND) {
         // The fence has already signalled, so the GPU is finished with this command buffer; the witness only certifies
         // its pool and address pages for reuse. A missing one used to switch the backend off for the whole process, and
@@ -8733,17 +8849,9 @@ void nvmtl_vk_image_destroy(nvk_image *i)
     nvmtl_fx_image_gone(&g_fx, g_cmd_submitted, i->view, i->w, i->h, i->fmt, i->storage, (i->pool ? NVMTL_FX_POOLED : 0) | (i->placed ? NVMTL_FX_PLACED : 0), t_fx_dying);
     pthread_mutex_unlock(&g_fx_lock);
     t_fx_dying = NULL;
-    if (nvmtl_image_grace_on()) {
-        nvmtl_grace_img *e = calloc(1, sizeof *e);
-        if (e) {
-            e->img = *i; memset(i, 0, sizeof *i);
-            pthread_mutex_lock(&g_grace_lock);
-            e->seq = nvmtl_grace_seq_locked();   // the last submit that can still read it (in flight or begun)
-            if (g_grace_tail) g_grace_tail->next = e; else g_grace_head = e;
-            g_grace_tail = e; g_grace_n++;
-            pthread_mutex_unlock(&g_grace_lock);
-            return;
-        }
+    if (nvmtl_image_grace_on() && nvmtl_image_grace_enqueue(i, NULL, NULL)) {
+        memset(i, 0, sizeof *i);
+        return;
     }
     nvmtl_vk_image_destroy_now(i);
 }
@@ -9516,12 +9624,14 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const 
     uint8_t *dst = (uint8_t *)stageb->map;
     for (uint32_t r = 0; r < rows; r++) memcpy(dst + (size_t)r * cols * bpp, (const uint8_t *)src + (size_t)r * row_bytes, (size_t)cols * bpp);
     if (nvmtl_vk_cmd_begin(q, c)) { if (au) { nvmtl_vk_buffer_destroy(&au->stage); free(au); } return -1; }
-    img_to(c, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-           VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    const int surfin_ord = g_up_force_async && nvmtl_surfin_ordered_on();
+    img_to(c, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+           surfin_ord ? (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_SHADER_READ_BIT) : 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+           surfin_ord ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
     VkBufferImageCopy bic = { 0, 0, 0, { nvmtl_copy_aspect(img), level, img->mtl_type == 7 ? 0u : layer, 1 }, { (int32_t)x, (int32_t)y, img->mtl_type == 7 ? (int32_t)layer : 0 }, { w, h, 1 } };
     pvkCmdCopyBufferToImage(c->cb, (VkBuffer)stageb->buf, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
     img_to(c, img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
     if (au) {
         // submit without waiting; queue order + the SHADER_READ barrier above order the copy before any later
         // draw that samples this image, and the handle is finished before a readback, destroy or re-upload.
@@ -10035,16 +10145,8 @@ void nvmtl_vk_image_view_destroy(void *view)
 {
     if (!view || g_state != 1) return;
     if (nvmtl_image_grace_on()) {
-        nvmtl_grace_img *e = calloc(1, sizeof *e);
-        if (e) {
-            e->img.view = view;   // img NULL: a view-only entry, nvmtl_vk_image_destroy_now destroys the view alone
-            pthread_mutex_lock(&g_grace_lock);
-            e->seq = nvmtl_grace_seq_locked();
-            if (g_grace_tail) g_grace_tail->next = e; else g_grace_head = e;
-            g_grace_tail = e; g_grace_n++;
-            pthread_mutex_unlock(&g_grace_lock);
-            return;
-        }
+        nvk_image tmp; memset(&tmp, 0, sizeof tmp); tmp.view = view;
+        if (nvmtl_image_grace_enqueue(&tmp, NULL, NULL)) return;
     }
     pvkDestroyImageView(g_dev, (VkImageView)view, NULL);
 }
@@ -10083,18 +10185,7 @@ int nvmtl_vk_texel_view_create(nvk_buffer *b, size_t offset, size_t range, uint3
 void nvmtl_vk_texel_view_destroy(void *alias, void *view)
 {
     if (!view && !alias) return;
-    if (g_state == 1 && nvmtl_image_grace_on()) {
-        nvmtl_grace_img *e = calloc(1, sizeof *e);
-        if (e) {
-            e->bufview = view; e->alias = alias;
-            pthread_mutex_lock(&g_grace_lock);
-            e->seq = nvmtl_grace_seq_locked();
-            if (g_grace_tail) g_grace_tail->next = e; else g_grace_head = e;
-            g_grace_tail = e; g_grace_n++;
-            pthread_mutex_unlock(&g_grace_lock);
-            return;
-        }
-    }
+    if (g_state == 1 && nvmtl_image_grace_on() && nvmtl_image_grace_enqueue(NULL, view, alias)) return;
     nvmtl_vk_texel_view_destroy_now(alias, view);
 }
 static void nvmtl_vk_texel_view_destroy_now(void *alias, void *view)
@@ -11206,41 +11297,49 @@ static int pool_block_take(pool_block *blk, size_t len, size_t *off)
 }
 static void pool_block_give(pool_block *blk, size_t off, size_t len)
 {
-    if (off + len == blk->used) { blk->used = off; }
-    else {
-        for (uint32_t i = 0; i < blk->nfr; i++) {
-            if (blk->fr[i].off + blk->fr[i].len == off) { blk->fr[i].len += len; return; }
-            if (off + len == blk->fr[i].off) { blk->fr[i].off = off; blk->fr[i].len += len; return; }
+    if (!blk->nlive) { blk->used = 0; blk->nfr = 0; return; }
+    /* Full 3-way coalescing with adjacent free ranges and tail-trim against blk->used. */
+    size_t lo = off, hi = off + len;
+    int merged = 1;
+    while (merged) {
+        merged = 0;
+        for (uint32_t i = 0; i < blk->nfr; ) {
+            const size_t flo = blk->fr[i].off, fhi = flo + blk->fr[i].len;
+            if (fhi == lo) { lo = flo; blk->fr[i] = blk->fr[--blk->nfr]; merged = 1; }
+            else if (hi == flo) { hi = fhi; blk->fr[i] = blk->fr[--blk->nfr]; merged = 1; }
+            else i++;
         }
-        if (blk->nfr == blk->cfr) { uint32_t c = blk->cfr ? blk->cfr * 2 : 64; pool_range *n = realloc(blk->fr, c * sizeof *n); if (!n) return; blk->fr = n; blk->cfr = c; }
-        blk->fr[blk->nfr].off = off; blk->fr[blk->nfr].len = len; blk->nfr++;
     }
-    if (!blk->nlive) { blk->used = 0; blk->nfr = 0; }
+    if (hi == blk->used) { blk->used = lo; return; }
+    if (blk->nfr == blk->cfr) { uint32_t c = blk->cfr ? blk->cfr * 2 : 64; pool_range *n = realloc(blk->fr, c * sizeof *n); if (!n) return; blk->fr = n; blk->cfr = c; }
+    blk->fr[blk->nfr].off = lo; blk->fr[blk->nfr].len = hi - lo; blk->nfr++;
 }
 static int vpool_on(void)
 {
     static int on = -1;
     if (on < 0) { const char *e = getenv("NVMTL_SHARED_POOL_VRAM"); on = !(e && e[0] == '0');
         if (!on) nvlog("vk: small Shared buffers stay in the system-RAM pool (NVMTL_SHARED_POOL_VRAM=0)"); }
-    return on && bar1_on() && !g_bar1_off;
+    return on && bar1_on() && !__atomic_load_n(&g_bar1_off, __ATOMIC_ACQUIRE);
 }
 static const char *pool_place_why(int vram)
 {
     if (vram) return "VRAM through BAR1";
     if (!bar1_on()) return "system RAM BY DESIGN - Shared is system RAM on a discrete GPU (batch 56; NVMTL_SHARED_VRAM=1 opts in)";
-    if (g_bar1_off) return "system RAM - BAR1 REFUSED a VRAM block for this process (see the REFUSED line above)";
+    if (__atomic_load_n(&g_bar1_off, __ATOMIC_ACQUIRE)) return "system RAM - BAR1 REFUSED a VRAM block for this process (see the REFUSED line above)";
     return "system RAM - this request never asked for VRAM (host_visible != 2)";
 }
 static int vpool_heap_create(size_t size, nvk_heap *out)
 {
-    static uint32_t bits;
+    static _Atomic uint32_t bits_cached;
     memset(out, 0, sizeof *out);
+    uint32_t bits = atomic_load_explicit(&bits_cached, memory_order_acquire);
     if (!bits) {
         VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, 4096, NVMTL_BUFFER_USAGE, VK_SHARING_MODE_EXCLUSIVE, 0, NULL };
         VkBuffer pb = VK_NULL_HANDLE;
         if (pvkCreateBuffer(g_dev, &bci, NULL, &pb) != VK_SUCCESS) return -1;
         VkMemoryRequirements mr; pvkGetBufferMemoryRequirements(g_dev, pb, &mr); pvkDestroyBuffer(g_dev, pb, NULL);
         bits = mr.memoryTypeBits; if (!bits) return -1;
+        atomic_store_explicit(&bits_cached, bits, memory_order_release);
     }
     int bt = bar1_memtype(bits, size); if (bt < 0) return -1;
     VkMemoryAllocateFlagsInfo bf = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, NULL, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0 };
@@ -11251,11 +11350,13 @@ static int vpool_heap_create(size_t size, nvk_heap *out)
     if (r2 != VK_SUCCESS || !bp) {
         if (r1 == VK_SUCCESS && r2 == VK_SUCCESS) pvkUnmapMemory(g_dev, bm);
         if (bm) pvkFreeMemory(g_dev, bm, NULL);
-        g_bar1_off = 1;
-        nvlog("buffer pool: VRAM block REFUSED (alloc %d, map %d) at %zu BAR bytes - small Shared buffers take system RAM for this process", r1, r2, g_bar1_bytes);
+        __atomic_store_n(&g_bar1_off, 1, __ATOMIC_RELEASE);
+        nvlog("buffer pool: VRAM block REFUSED (alloc %d, map %d) at %zu BAR bytes - small Shared buffers take system RAM for this process",
+              r1, r2, __atomic_load_n(&g_bar1_bytes, __ATOMIC_RELAXED));
         return -1; }
     out->mem = bm; out->map = bp; out->size = size; out->memtype = (uint32_t)bt; out->host_visible = 1;
-    g_alloc_bytes += size; g_bar1_bytes += size;
+    __atomic_fetch_add(&g_alloc_bytes, size, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_bar1_bytes, size, __ATOMIC_RELAXED);
     return 0;
 }
 static int pool_buffer_create_in(int vram, size_t size, nvk_buffer *out)
@@ -11266,14 +11367,24 @@ static int pool_buffer_create_in(int vram, size_t size, nvk_buffer *out)
     pool_block *blk = *head; size_t off = 0; int got = 0;
     for (; blk; blk = blk->next) if (pool_block_take(blk, len, &off)) { got = 1; break; }
     if (!got) {
+        pthread_mutex_unlock(&g_pool_lock);
         pool_block *nb = calloc(1, sizeof *nb);
-        if (!nb || (vram ? vpool_heap_create(NVMTL_VPOOL_BLOCK, &nb->heap) : nvmtl_vk_heap_create(NVMTL_POOL_BLOCK, 1, &nb->heap))) { free(nb); pthread_mutex_unlock(&g_pool_lock); return -1; }
+        if (!nb || (vram ? vpool_heap_create(NVMTL_VPOOL_BLOCK, &nb->heap) : nvmtl_vk_heap_create(NVMTL_POOL_BLOCK, 1, &nb->heap))) { free(nb); return -1; }
+        /* Zero the 32 MiB host-mapped block outside g_pool_lock so concurrent pool allocs/frees never stall on memset/page-faults. */
+        nvmtl_vk_heap_zero(&nb->heap, vram ? "buffer pool (VRAM through BAR1)" : "buffer pool");
+        pthread_mutex_lock(&g_pool_lock);
+        if (!pool_block_take(nb, len, &off)) {
+            pthread_mutex_unlock(&g_pool_lock);
+            const size_t hs = nb->heap.size;
+            nvmtl_vk_heap_destroy(&nb->heap); free(nb);
+            if (vram) __atomic_fetch_sub(&g_bar1_bytes, hs, __ATOMIC_RELAXED);
+            return -1;
+        }
         nb->vram = vram; nb->next = *head; *head = nb; g_pool_blocks++; if (vram) g_vpool_blocks++;
-        nvmtl_vk_heap_zero(&nb->heap, vram ? "buffer pool (VRAM through BAR1)" : "buffer pool");   // mapped: a host memset, no submit under the pool lock
         nvlog("buffer pool: block #%llu mapped (%zu MiB, %s; %llu VRAM blocks, memory type %u); %llu pooled buffers live in %llu bytes of ranges",
               (unsigned long long)g_pool_blocks, nb->heap.size >> 20, pool_place_why(vram), (unsigned long long)g_vpool_blocks,
               nb->heap.memtype, (unsigned long long)g_pool_live, (unsigned long long)g_pool_bytes);
-        blk = nb; if (!pool_block_take(blk, len, &off)) { pthread_mutex_unlock(&g_pool_lock); return -1; }
+        blk = nb;
     }
     blk->nlive++; g_pool_live++; g_pool_bytes += len;
     pthread_mutex_unlock(&g_pool_lock);
@@ -11303,7 +11414,7 @@ static void pool_buffer_release(nvk_buffer *b)
             pool_block **pp = head; while (*pp && *pp != blk) pp = &(*pp)->next;
             if (*pp) { *pp = blk->next; const size_t hs = blk->heap.size; const int v = blk->vram;
                 nvmtl_vk_heap_destroy(&blk->heap); free(blk->fr); free(blk); g_pool_blocks--;
-                if (v == 1) { g_vpool_blocks--; g_bar1_bytes -= hs; } }
+                if (v == 1) { g_vpool_blocks--; __atomic_fetch_sub(&g_bar1_bytes, hs, __ATOMIC_RELAXED); } }
         }
     }
     pthread_mutex_unlock(&g_pool_lock);
@@ -11335,18 +11446,24 @@ static pool_block *pool_take_vram(int vram, uint32_t bits, size_t reserved, size
     pool_block *blk = *pool_head(vram); int got = 0;
     for (; blk; blk = blk->next) if ((bits & (1u << blk->heap.memtype)) && pool_block_take(blk, reserved, off)) { got = 1; break; }
     if (!got) {
+        pthread_mutex_unlock(&g_pool_lock);
         pool_block *fresh = calloc(1, sizeof *fresh);
-        if (!fresh || nvmtl_vk_heap_create(NVMTL_POOL_BLOCK, 0, &fresh->heap)) { free(fresh); pthread_mutex_unlock(&g_pool_lock); return NULL; }
-        if (!(bits & (1u << fresh->heap.memtype)) || !pool_block_take(fresh, reserved, off)) {
-            nvmtl_vk_heap_destroy(&fresh->heap); free(fresh); pthread_mutex_unlock(&g_pool_lock); return NULL; }
+        if (!fresh || nvmtl_vk_heap_create(NVMTL_POOL_BLOCK, 0, &fresh->heap)) { free(fresh); return NULL; }
+        if (!(bits & (1u << fresh->heap.memtype)) || reserved > fresh->heap.size) {
+            nvmtl_vk_heap_destroy(&fresh->heap); free(fresh); return NULL; }
+        /* Zero the fresh VRAM block BEFORE listing it in *pool_head(vram) (and outside g_pool_lock):
+           previously it was listed first, so another thread could sub-allocate, write, and submit before
+           this thread's vkCmdFillBuffer(0) ran, zeroing live VRAM. */
+        nvmtl_vk_heap_zero(&fresh->heap, what);
+        pthread_mutex_lock(&g_pool_lock);
+        if (!pool_block_take(fresh, reserved, off)) {
+            pthread_mutex_unlock(&g_pool_lock);
+            nvmtl_vk_heap_destroy(&fresh->heap); free(fresh); return NULL; }
         fresh->vram = vram; fresh->next = *pool_head(vram); *pool_head(vram) = fresh; g_pool_blocks++; blk = fresh;
         nvlog("%s pool: %zu MiB block, memory type %u, %llu pool blocks in all", what, fresh->heap.size >> 20, fresh->heap.memtype, (unsigned long long)g_pool_blocks);
     }
     blk->nlive++; g_pool_live++; g_pool_bytes += reserved;
     pthread_mutex_unlock(&g_pool_lock);
-    // A fresh VRAM block is cleared outside the pool lock (the clear submits and waits, and a submit's retire can take
-    // that lock). The block is already listed, but every use of a range in it is a later submit on the in-order queue.
-    if (!got) nvmtl_vk_heap_zero(&blk->heap, what);
     return blk;
 }
 static int private_pool_buffer_create(size_t size, nvk_buffer *out)
@@ -11375,8 +11492,13 @@ static int private_pool_buffer_create(size_t size, nvk_buffer *out)
 static int image_pool_bind(nvk_image *out)
 {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("NVMTL_IMAGE_POOL"); on = e && e[0] == '1';
-        if (on) nvlog("vk: optimal images of up to %u KB share %u MiB VRAM blocks (NVMTL_IMAGE_POOL=1)", NVMTL_POOL_MAX >> 10, NVMTL_POOL_BLOCK >> 20); }
+    if (on < 0) {
+        const char *e = getenv("NVMTL_IMAGE_POOL");
+        const char *me = getprogname();
+        const int is_ws = me && !strcmp(me, "WindowServer");
+        on = e && (e[0] == '2' || (e[0] == '1' && !is_ws));
+        if (on) nvlog("vk: optimal images of up to %u KB share %u MiB VRAM blocks (NVMTL_IMAGE_POOL=%s)", NVMTL_POOL_MAX >> 10, NVMTL_POOL_BLOCK >> 20, e);
+    }
     if (!on) return -1;
     VkMemoryDedicatedRequirements dedicated = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
     VkMemoryRequirements2 requirements = { VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &dedicated };
@@ -11737,6 +11859,53 @@ static void dlss_describe(const char *what, const nvk_image *i)
     if (i) nvlog("dlss: %-8s VkFormat %u %ux%u mips %u layers %u type %u samples %u usage 0x%x storage %u aspect 0x%x",
                  what, i->fmt, i->w, i->h, i->mips, i->layers, i->mtl_type, i->samples, i->usage, i->storage, nvmtl_barrier_aspect(i));
 }
+typedef struct nvmtl_dlss_grace { int kind; void *feature; nvmtl_pl_node life; } nvmtl_dlss_grace;
+static nvmtl_pl_state g_dlss_bg; static pthread_mutex_t g_dlss_bg_lock = PTHREAD_MUTEX_INITIALIZER;
+static void nvmtl_dlss_destroy_now(int kind, void *feature)
+{
+    if (!feature) return;
+    if (kind == 0) nvmtl_dlss_feature_destroy((nvmtl_dlss_feature *)feature);
+    else if (kind == 1) nvmtl_dlss_rr_feature_destroy((nvmtl_dlss_rr_feature *)feature);
+    else nvmtl_dlss_fg_feature_destroy((nvmtl_dlss_fg_feature *)feature);
+}
+static void nvmtl_dlss_grace_reap(void)
+{
+    nvmtl_pl_node *due = NULL;
+    pthread_mutex_lock(&g_dlss_bg_lock);
+    (void)nvmtl_pl_reap(&g_dlss_bg, __atomic_load_n(&g_cmd_finished_seq, __ATOMIC_ACQUIRE), &due);
+    pthread_mutex_unlock(&g_dlss_bg_lock);
+    while (due) {
+        nvmtl_pl_node *e = due; due = e->cool;
+        nvmtl_dlss_grace *g = (nvmtl_dlss_grace *)((char *)e - offsetof(nvmtl_dlss_grace, life));
+        nvmtl_dlss_destroy_now(g->kind, g->feature);
+        free(g);
+    }
+}
+static void nvmtl_dlss_enqueue_destroy(int kind, void *feature, uint64_t stamp)
+{
+    if (!feature) return;
+    nvmtl_dlss_grace *g = calloc(1, sizeof *g);
+    if (!g) { nvmtl_dlss_destroy_now(kind, feature); return; }
+    g->kind = kind; g->feature = feature;
+    nvmtl_pl_stamp(&g->life, stamp);
+    pthread_mutex_lock(&g_dlss_bg_lock);
+    nvmtl_pl_made(&g_dlss_bg);
+    const int now = nvmtl_pl_release(&g_dlss_bg, &g->life, __atomic_load_n(&g_cmd_finished_seq, __ATOMIC_ACQUIRE), 0);
+    pthread_mutex_unlock(&g_dlss_bg_lock);
+    if (now) { nvmtl_dlss_destroy_now(g->kind, g->feature); free(g); }
+}
+void nvmtl_vk_dlss_destroy(void *feature)
+{
+    nvmtl_dlss_enqueue_destroy(0, feature, atomic_load_explicit(&g_cmd_submitted, memory_order_acquire));
+}
+void nvmtl_vk_dlss_rr_destroy(void *feature)
+{
+    nvmtl_dlss_enqueue_destroy(1, feature, atomic_load_explicit(&g_cmd_submitted, memory_order_acquire));
+}
+void nvmtl_vk_dlss_fg_destroy(void *feature)
+{
+    nvmtl_dlss_enqueue_destroy(2, feature, atomic_load_explicit(&g_cmd_submitted, memory_order_acquire));
+}
 int nvmtl_vk_cmd_dlss(nvk_cmdbuf *c, void **feature, const nvmtl_vk_dlss_args *a)
 {
     if (!c || !feature || !a || !nvmtl_dlss_ready()) return -1;
@@ -11777,8 +11946,9 @@ int nvmtl_vk_cmd_dlss(nvk_cmdbuf *c, void **feature, const nvmtl_vk_dlss_args *a
                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
     nvmtl_dlss_feature *f = (nvmtl_dlss_feature *)*feature;
     if (f && memcmp(nvmtl_dlss_feature_cfg(f), &want, sizeof want)) {
-        nvlog("dlss: scaler settings changed - making a new feature (the old one is kept until the process ends)");
-        f = NULL;
+        nvlog("dlss: scaler settings changed - retiring old feature and making a new one");
+        nvmtl_dlss_enqueue_destroy(0, f, atomic_load_explicit(&g_cmd_submitted, memory_order_acquire) + 1);
+        *feature = NULL; f = NULL;
     }
     if (!f) {
         f = nvmtl_dlss_feature_create(c->cb, &want); if (!f) return -1; *feature = f;
@@ -11835,8 +12005,9 @@ int nvmtl_vk_cmd_dlss_rr(nvk_cmdbuf *c, void **feature, const nvmtl_vk_dlss_rr_a
                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
     nvmtl_dlss_rr_feature *f = (nvmtl_dlss_rr_feature *)*feature;
     if (f && memcmp(nvmtl_dlss_rr_feature_cfg(f), &want, sizeof want)) {
-        nvlog("dlss: denoised scaler settings changed - making a new RR feature (the old one is kept until the process ends)");
-        f = NULL;
+        nvlog("dlss: denoised scaler settings changed - retiring old RR feature and making a new one");
+        nvmtl_dlss_enqueue_destroy(1, f, atomic_load_explicit(&g_cmd_submitted, memory_order_acquire) + 1);
+        *feature = NULL; f = NULL;
     }
     if (!f) {
         f = nvmtl_dlss_rr_feature_create(c->cb, &want); if (!f) return -1; *feature = f;
@@ -11886,8 +12057,9 @@ int nvmtl_vk_cmd_dlss_fg(nvk_cmdbuf *c, void **feature, const nvmtl_vk_dlss_fg_a
                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
     nvmtl_dlss_fg_feature *f = (nvmtl_dlss_fg_feature *)*feature;
     if (f && memcmp(nvmtl_dlss_fg_feature_cfg(f), &want, sizeof want)) {
-        nvlog("dlss: frame interpolator settings changed - making a new FG feature (the old one is kept until the process ends)");
-        f = NULL;
+        nvlog("dlss: frame interpolator settings changed - retiring old FG feature and making a new one");
+        nvmtl_dlss_enqueue_destroy(2, f, atomic_load_explicit(&g_cmd_submitted, memory_order_acquire) + 1);
+        *feature = NULL; f = NULL;
     }
     if (!f) {
         f = nvmtl_dlss_fg_feature_create(c->cb, &want); if (!f) return -1; *feature = f;

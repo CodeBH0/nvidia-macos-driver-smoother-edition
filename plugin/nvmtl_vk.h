@@ -65,7 +65,7 @@ void nvmtl_vk_pipeline_destroy(nvk_pipeline *p);
 typedef struct { void *pool; nvk_buffer stage; } nvk_queue;
 #include "nvmtl_sampler_desc.h"
 typedef struct { void *s; int linear, repeat; float lod_min, lod_max; nvmtl_sampler_desc desc; int full_state; } nvk_sampler;
-typedef struct { void *pool, *set; } nvk_setref;
+typedef struct { void *pool, *set; unsigned kind; } nvk_setref;
 typedef struct {
     uint64_t gpu_tick, uptime_ns, uncertainty_ns;
     uint32_t valid_bits;
@@ -86,7 +86,7 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                  void *address_pages; unsigned address_count;
                  uint64_t *icb_tabs[2]; unsigned icb_ntabs, icb_slot;   /* GPU-encoded ICB replay: per-slot address table copies (vertex, fragment) and the one in use, 1-based, 0 = none */
                  unsigned nobind, skipped;
-                 void *dcache[32]; void *dcachepool; unsigned ndcache, dcache_gl_uniform;
+                 nvk_setref dcache[32]; unsigned ndcache, dcache_gl_uniform;
                  unsigned in_rp, occlusion_reset; uint32_t wseq;
                  void *fetchview[NVMTL_NCOL];   /* the open pass's colour views, read by [[color(n)]] framebuffer fetch */
                  void *fcopyview[NVMTL_NCOL];   /* copies of the colour attachments, for fetch_copy pipelines */
@@ -466,6 +466,7 @@ typedef struct {
 } nvmtl_vk_dlss_args;
 int nvmtl_vk_dlss_available(void);
 int nvmtl_vk_cmd_dlss(nvk_cmdbuf *c, void **feature, const nvmtl_vk_dlss_args *a);
+void nvmtl_vk_dlss_destroy(void *feature);
 // DLSS Ray Reconstruction behind the MetalFX temporal denoised scaler. rr_available: nvmtl_vk_dlss_available and the core
 // reported Ray Reconstruction. cmd_dlss_rr records one denoise + upscale; *feature works as for cmd_dlss.
 typedef struct {
@@ -479,6 +480,7 @@ typedef struct {
 } nvmtl_vk_dlss_rr_args;
 int nvmtl_vk_dlss_rr_available(void);
 int nvmtl_vk_cmd_dlss_rr(nvk_cmdbuf *c, void **feature, const nvmtl_vk_dlss_rr_args *a);
+void nvmtl_vk_dlss_rr_destroy(void *feature);
 // DLSS Frame Generation behind the MetalFX frame interpolator: one evaluation writes the in-between frame into output.
 typedef struct {
     nvk_image *color, *depth, *motion, *output, *ui;   // ui may be NULL
@@ -493,6 +495,7 @@ typedef struct {
 } nvmtl_vk_dlss_fg_args;
 int nvmtl_vk_dlss_fg_available(void);
 int nvmtl_vk_cmd_dlss_fg(nvk_cmdbuf *c, void **feature, const nvmtl_vk_dlss_fg_args *a);
+void nvmtl_vk_dlss_fg_destroy(void *feature);
 int nvmtl_vk_cmd_blit_convert(nvk_cmdbuf *c, nvk_image *src, uint32_t sl, uint32_t ss, uint32_t sx, uint32_t sy,
                               nvk_image *dst, uint32_t dl, uint32_t ds, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h);
 void nvmtl_vk_buffer_destroy(nvk_buffer *b);

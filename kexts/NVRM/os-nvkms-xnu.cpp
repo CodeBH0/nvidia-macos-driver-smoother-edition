@@ -35,10 +35,12 @@ struct nvkms_timer_t;
 static IOSimpleLock *gKmsTimerQueueLock;
 static thread_call_t gKmsTimerWorker;
 static nvkms_timer_t *gKmsTimerHead, *gKmsTimerTail;
-static SInt64 gKmsTimerDepth, gKmsTimerMaxDepth, gKmsTimerExecuted;
+static bool gKmsTimerWorkerActive = false;
+static SInt64 gKmsTimerDepth, gKmsTimerMaxDepth, gKmsTimerExecuted, gKmsTimerFastEnq;
 SYSCTL_QUAD(_debug, OID_AUTO, nvrm_kms_timer_depth, CTLFLAG_RD, &gKmsTimerDepth, "queued NVKMS timers");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrm_kms_timer_max_depth, CTLFLAG_RD, &gKmsTimerMaxDepth, "peak queued NVKMS timers");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrm_kms_timer_executed, CTLFLAG_RD, &gKmsTimerExecuted, "completed NVKMS timer callbacks");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrm_kms_timer_fast, CTLFLAG_RD, &gKmsTimerFastEnq, "immediate NVKMS timers enqueued without a thread_call");
 static void kms_timer_drain(thread_call_param_t, thread_call_param_t);
 
 // System sleep, the part nvkms_pm_lock does in nvidia-modeset-linux.c. nvkms_xnu_suspend() moves NVKMS to SUSPENDED
@@ -192,6 +194,7 @@ NvBool nvkms_xnu_load(void)
     sysctl_register_oid(&sysctl__debug_nvrm_kms_timer_depth);
     sysctl_register_oid(&sysctl__debug_nvrm_kms_timer_max_depth);
     sysctl_register_oid(&sysctl__debug_nvrm_kms_timer_executed);
+    sysctl_register_oid(&sysctl__debug_nvrm_kms_timer_fast);
     kprintf("NVRM-xnu: NVKMS timers use serial ONCE worker; event callbacks ONCE at kernel priority\n");
     nv_gpu_info_t info[1];
     if (nvkms_enumerate_gpus(info) == 1) { nvKmsKapiProbe(&info[0]); kprintf("NVRM-xnu: nvKmsKapiProbe gpu_id 0x%x\n", info[0].gpu_id); }
@@ -361,62 +364,137 @@ struct nvkms_timer_t {
     void *dataPtr; NvU32 dataU32;
     NvBool isRefPtr, cancel, complete;
 };
-static void kms_timer_release(struct nvkms_timer_t *t) { thread_call_free(t->call); kern_os_free(t); }
-static void kms_timer_execute(struct nvkms_timer_t *t)
+static nvkms_timer_t *gKmsTimerFreeHead = NULL;
+static unsigned gKmsTimerFreeCount = 0;
+static const unsigned kKmsTimerFreeMax = 64;
+static struct nvkms_timer_t *kms_timer_alloc(void)
 {
-    void *dataPtr;
+    struct nvkms_timer_t *t = NULL;
+    if (gKmsTimerQueueLock) {
+        IOSimpleLockLock(gKmsTimerQueueLock);
+        if (gKmsTimerFreeHead) {
+            t = gKmsTimerFreeHead;
+            gKmsTimerFreeHead = t->next;
+            gKmsTimerFreeCount--;
+        }
+        IOSimpleLockUnlock(gKmsTimerQueueLock);
+    }
+    if (!t) t = (struct nvkms_timer_t *)kern_os_malloc(sizeof *t);
+    if (t) nvu_memset(t, 0, sizeof *t);
+    return t;
+}
+static void kms_timer_release(struct nvkms_timer_t *t)
+{
+    if (t->call) { thread_call_free(t->call); t->call = NULL; }
+    if (gKmsTimerQueueLock) {
+        bool pooled = false;
+        IOSimpleLockLock(gKmsTimerQueueLock);
+        if (gKmsTimerFreeCount < kKmsTimerFreeMax) {
+            t->next = gKmsTimerFreeHead;
+            gKmsTimerFreeHead = t;
+            gKmsTimerFreeCount++;
+            pooled = true;
+        }
+        IOSimpleLockUnlock(gKmsTimerQueueLock);
+        if (pooled) return;
+    }
+    kern_os_free(t);
+}
+static void kms_timer_execute_batch(nvkms_timer_t **batch, unsigned count)
+{
+    nvkms_timer_t *toFree[8];
+    unsigned nFree = 0;
     IOLockLock(gKmsLock);
     // As nvkms_kthread_q_callback: hold timers (DP IRQs, hot-plug) until the resume. On a GPU that never came back
     // the callback is skipped but the timer completes as usual: NVKMS still owns a plain timer's handle and frees it
     // with nvkms_free_timer(), so it must not be treated as cancelled (and freed) here.
     const bool gpuUp = kms_pm_wait_locked(false, 0);
-    if (t->isRefPtr) { dataPtr = nvkms_dec_ref((struct nvkms_ref_ptr *)t->dataPtr); if (!dataPtr) t->cancel = NV_TRUE; }
-    else dataPtr = t->dataPtr;
-    if (!t->cancel) { if (gpuUp) t->proc(dataPtr, t->dataU32); t->complete = NV_TRUE; }
-    NvBool freeIt = t->isRefPtr || t->cancel;
+    for (unsigned i = 0; i < count; i++) {
+        nvkms_timer_t *t = batch[i];
+        void *dataPtr;
+        if (t->isRefPtr) { dataPtr = nvkms_dec_ref((struct nvkms_ref_ptr *)t->dataPtr); if (!dataPtr) t->cancel = NV_TRUE; }
+        else dataPtr = t->dataPtr;
+        if (!t->cancel) { if (gpuUp) t->proc(dataPtr, t->dataU32); t->complete = NV_TRUE; }
+        if (t->isRefPtr || t->cancel) toFree[nFree++] = t;
+    }
     IOLockUnlock(gKmsLock);
-    if (freeIt) kms_timer_release(t);
-    OSAddAtomic64(1, &gKmsTimerExecuted);
+    for (unsigned i = 0; i < nFree; i++) kms_timer_release(toFree[i]);
+    OSAddAtomic64((SInt64)count, &gKmsTimerExecuted);
+}
+static void kms_timer_enqueue(nvkms_timer_t *t)
+{
+    bool kick = false;
+    struct nvkms_ref_ptr *dupRef = NULL;
+    IOSimpleLockLock(gKmsTimerQueueLock);
+    // Coalesce duplicate pending zero-delay ref-ptr callbacks (e.g. NonStallInterruptCallback bursts)
+    // so redundant wakes do not hammer gKmsLock; plain handle-owned timers are never coalesced.
+    if (t->isRefPtr && !t->call) {
+        for (nvkms_timer_t *q = gKmsTimerHead; q; q = q->next) {
+            if (q->isRefPtr && !q->cancel && q->proc == t->proc &&
+                q->dataPtr == t->dataPtr && q->dataU32 == t->dataU32) {
+                dupRef = (struct nvkms_ref_ptr *)t->dataPtr;
+                break;
+            }
+        }
+    }
+    if (!dupRef) {
+        t->next = NULL;
+        if (gKmsTimerTail) gKmsTimerTail->next = t;
+        else gKmsTimerHead = t;
+        gKmsTimerTail = t;
+        gKmsTimerDepth++;
+        if (gKmsTimerDepth > gKmsTimerMaxDepth) gKmsTimerMaxDepth = gKmsTimerDepth;
+        if (!gKmsTimerWorkerActive) { gKmsTimerWorkerActive = true; kick = true; }
+    }
+    IOSimpleLockUnlock(gKmsTimerQueueLock);
+    if (dupRef) {
+        (void)nvkms_dec_ref(dupRef);
+        kms_timer_release(t);
+        return;
+    }
+    if (kick) thread_call_enter(gKmsTimerWorker);
 }
 static void kms_timer_drain(thread_call_param_t, thread_call_param_t)
 {
     for (;;) {
+        nvkms_timer_t *batch[8];
+        unsigned count = 0;
         IOSimpleLockLock(gKmsTimerQueueLock);
-        nvkms_timer_t *t = gKmsTimerHead;
-        if (t) {
+        while (gKmsTimerHead && count < 8) {
+            nvkms_timer_t *t = gKmsTimerHead;
             gKmsTimerHead = t->next;
             if (!gKmsTimerHead) gKmsTimerTail = NULL;
             t->next = NULL;
             gKmsTimerDepth--;
+            batch[count++] = t;
         }
+        if (count == 0) gKmsTimerWorkerActive = false;
         IOSimpleLockUnlock(gKmsTimerQueueLock);
-        if (!t) return;
-        kms_timer_execute(t);
+        if (count == 0) return;
+        kms_timer_execute_batch(batch, count);
     }
 }
 static void kms_timer_fire(thread_call_param_t p0, thread_call_param_t)
 {
-    nvkms_timer_t *t = (nvkms_timer_t *)p0;
-    IOSimpleLockLock(gKmsTimerQueueLock);
-    if (gKmsTimerTail) gKmsTimerTail->next = t;
-    else gKmsTimerHead = t;
-    gKmsTimerTail = t;
-    gKmsTimerDepth++;
-    if (gKmsTimerDepth > gKmsTimerMaxDepth) gKmsTimerMaxDepth = gKmsTimerDepth;
-    IOSimpleLockUnlock(gKmsTimerQueueLock);
-    thread_call_enter(gKmsTimerWorker);
+    kms_timer_enqueue((nvkms_timer_t *)p0);
 }
 static struct nvkms_timer_t *kms_timer_start(nvkms_timer_proc_t *proc, void *dataPtr, NvU32 dataU32, NvBool isRefPtr, NvU64 usec)
 {
-    struct nvkms_timer_t *t = (struct nvkms_timer_t *)kern_os_malloc(sizeof *t);
+    struct nvkms_timer_t *t = kms_timer_alloc();
     if (!t) return NULL;
-    nvu_memset(t, 0, sizeof *t);
     t->proc = proc; t->dataPtr = dataPtr; t->dataU32 = dataU32; t->isRefPtr = isRefPtr;
+    if (usec == 0) {
+        if (isRefPtr) nvkms_inc_ref((struct nvkms_ref_ptr *)dataPtr);
+        OSAddAtomic64(1, &gKmsTimerFastEnq);
+        kms_timer_enqueue(t);
+        return t;
+    }
     t->call = thread_call_allocate(kms_timer_fire, t);
-    if (!t->call) { kern_os_free(t); return NULL; }
+    if (!t->call) { kms_timer_release(t); return NULL; }
     if (isRefPtr) nvkms_inc_ref((struct nvkms_ref_ptr *)dataPtr);
-    if (usec == 0) thread_call_enter(t->call);
-    else { uint64_t deadline; clock_interval_to_deadline((uint32_t)(usec > 0xffffffffull ? 0xffffffffu : usec), kMicrosecondScale, &deadline); thread_call_enter_delayed(t->call, deadline); }
+    uint64_t deadline;
+    clock_interval_to_deadline((uint32_t)(usec > 0xffffffffull ? 0xffffffffu : usec), kMicrosecondScale, &deadline);
+    thread_call_enter_delayed(t->call, deadline);
     return t;
 }
 nvkms_timer_handle_t *nvkms_alloc_timer(nvkms_timer_proc_t *proc, void *dataPtr, NvU32 dataU32, NvU64 usec)
@@ -433,7 +511,7 @@ void nvkms_free_timer(nvkms_timer_handle_t *handle)
     if (!t) return;
     if (t->complete) { kms_timer_release(t); return; }
     t->cancel = NV_TRUE;
-    if (thread_call_cancel(t->call)) kms_timer_release(t);
+    if (t->call && thread_call_cancel(t->call)) kms_timer_release(t);
 }
 
 void nvkms_event_queue_changed(nvkms_per_open_handle_t *pOpenKernel, NvBool eventsAvailable)

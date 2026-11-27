@@ -1,0 +1,637 @@
+--- a/src/nouveau/compiler/nak/from_nir.rs
++++ b/src/nouveau/compiler/nak/from_nir.rs
+@@ -3938,10 +3938,26 @@
+                 let size_B =
+                     (srcs[0].bit_size() / 8) * srcs[0].num_components();
+                 assert!(u32::from(size_B) <= intrin.align());
++                // speed267: a plain store is weak (STG.E), as NVIDIA's own compiler emits it; coherent/volatile stay
++                // strong.gpu. Measured 11-01 on GB7's particle with Shared (system-RAM) buffers: strong.gpu stores
++                // cost ~70-100 ns per threadgroup (an empty kernel: 317 us vs 5.6 us with the buffer in VRAM).
++                // Visibility across dispatches comes from the barriers between them, not from the store's order.
++                // NVMTL_NAK_STRONG_STORES=1 restores strong.gpu everywhere.
++                static STRONG_STORES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++                let strong_stores = *STRONG_STORES.get_or_init(|| {
++                    std::env::var_os("NVMTL_NAK_STRONG_STORES").is_some_and(|v| v != "0")
++                });
++                let store_order = if !strong_stores
++                    && (intrin.access() & (ACCESS_COHERENT | ACCESS_VOLATILE)) == 0
++                {
++                    MemOrder::Weak
++                } else {
++                    MemOrder::Strong(MemScope::GPU)
++                };
+                 let access = MemAccess {
+                     mem_type: MemType::from_size(size_B, false),
+                     space: MemSpace::Global(MemAddrType::A64),
+-                    order: MemOrder::Strong(MemScope::GPU),
++                    order: store_order,
+                     eviction_priority: self
+                         .get_eviction_priority(intrin.access()),
+                 };
+--- a/src/nouveau/compiler/nak/qmd.rs
++++ b/src/nouveau/compiler/nak/qmd.rs
+@@ -755,6 +755,23 @@
+             DEPENDENT_QMD0_POINTER
+         );
+         qmd_impl_set_dependent_qmd_schedule_post_v02_04!(clc6c0, QMDV03_00);
++
++        /// Ada/Ampere QMDv3.00 hardware prefetch: first 512 B of shader program at launch
++        /// (256 B units, within NAK's 2 KB shader-heap overalloc) + cbuf0 root descriptor prefetch.
++        fn set_prefetch(&mut self, prog_addr: u64, cbuf0_valid: bool) {
++            if qmd_no_prefetch() {
++                return;
++            }
++            let mut bv = QMDBitView::new(&mut self.qmd);
++            let pf = prog_addr >> 8;
++            set_field!(bv, clc6c0, QMDV03_00, PROGRAM_PREFETCH_ADDR_LOWER_SHIFTED, pf as u32);
++            set_field!(bv, clc6c0, QMDV03_00, PROGRAM_PREFETCH_ADDR_UPPER_SHIFTED, (pf >> 32) as u32);
++            set_field!(bv, clc6c0, QMDV03_00, PROGRAM_PREFETCH_SIZE, 2_u32);
++            set_field!(bv, clc6c0, QMDV03_00, PROGRAM_PREFETCH_TYPE, 0_u32);
++            if cbuf0_valid {
++                set_array!(bv, clc6c0, QMDV03_00, CONSTANT_BUFFER_PREFETCH_POST, 0, true);
++            }
++        }
+     }
+ }
+ use qmd_3_0::Qmd3_0;
+--- a/src/nouveau/compiler/nak_nir.c
++++ b/src/nouveau/compiler/nak_nir.c
+@@ -2819,7 +2819,7 @@
+ 
+    /* Small per-thread arrays (up to 16 elements by default, NAK_B83_ARRAYS=8|16|32 to change, NVMTL_NO_SMALL_ARRAYS
+     * to turn off) are lowered to if-else trees so they live in registers rather than local memory. */
+-   if (nak->sm == 120 && nir->info.stage == MESA_SHADER_COMPUTE) {
++   if (nak->sm >= 80 && nir->info.stage == MESA_SHADER_COMPUTE) {
+       const unsigned limit = nvmtl_small_array_limit(getenv("NAK_B83_ARRAYS"));
+       if (limit) {
+          const bool lowered = OPT(nir, nir_lower_indirect_derefs_to_if_else_trees,   /* 26.3 name */
+--- a/src/nouveau/vulkan/nvk_cmd_buffer.h
++++ b/src/nouveau/vulkan/nvk_cmd_buffer.h
+@@ -262,6 +262,7 @@
+    bool stats;       /* NVMTL_GDQ_STATS=1: barrier/chain counts to stderr at exit */
+    bool res;         /* NVMTL_GDQ_RES=1: k7 resident successors released by DECREMENT_DEPENDENCE */
+    uint32_t rescap;  /* NVMTL_GDQ_RESCAP: residents per chain before it is broken (default 16) */
++   uint32_t action;  /* NVMTL_GDQ_ACTION: 0 = layout default, 1 = QMD_SCHEDULE, 3 = INVALIDATE_COPY_SCHEDULE */
+ };
+ 
+ struct nvk_video_state {
+--- a/src/nouveau/vulkan/nvk_cmd_dispatch.c
++++ b/src/nouveau/vulkan/nvk_cmd_dispatch.c
+@@ -355,6 +355,7 @@
+       c.stats = (s = nvmtl_cfg_getenv("NVMTL_GDQ_STATS")) && atoi(s);
+       c.res = (s = nvmtl_cfg_getenv("NVMTL_GDQ_RES")) && atoi(s);
+       c.rescap = (s = nvmtl_cfg_getenv("NVMTL_GDQ_RESCAP")) && atoi(s) > 0 ? (uint32_t)atoi(s) : 16;
++      c.action = (s = nvmtl_cfg_getenv("NVMTL_GDQ_ACTION")) ? (uint32_t)(strtoul(s, NULL, 0) & 0x7u) : 0;
+       cfg = c;
+       done = true;
+    }
+@@ -415,7 +416,7 @@
+    __atomic_fetch_add(&nvk_gdq_stats[s], 1, __ATOMIC_RELAXED);
+ }
+ 
+-/* NVMTL_GDQ: set bits [lo, hi] of a QMD to v (bit positions from clcdc0qmd.h, QMD v5.00) */
++/* NVMTL_GDQ: set bits [lo, hi] of a QMD to v (bit positions from clc6c0qmd.h QMD v3.00 / clcdc0qmd.h QMD v5.00) */
+ static void
+ nvk_gdq_qmd_set(uint32_t *qmd, unsigned lo, unsigned hi, uint32_t v)
+ {
+@@ -425,6 +426,54 @@
+    }
+ }
+ 
++struct nvk_gdq_layout {
++   uint16_t dep_ptr_lo, dep_ptr_hi;
++   uint16_t dep_cnt_lo, dep_cnt_hi;
++   uint16_t dep_act_lo, dep_act_hi;
++   uint16_t dep_pf;
++   uint16_t dep_en;
++   uint16_t membar_lo, membar_hi;
++   uint16_t inv_base;    /* +0=HDR, +1=SAMP, +2=TEX_DATA, +3=SHADER_DATA, +4=INSTR, +5=CONST */
++   uint16_t dis_auto_inv;
++   uint32_t default_sched_action;
++};
++
++static const struct nvk_gdq_layout nvk_gdq_v3 = {
++   /* clc6c0qmd.h (QMDV03_00: Ampere / Ada) */
++   .dep_ptr_lo = 480, .dep_ptr_hi = 511,
++   .dep_cnt_lo = 142, .dep_cnt_hi = 157,
++   .dep_act_lo = 513, .dep_act_hi = 515,
++   .dep_pf = 516,
++   .dep_en = 512,
++   .membar_lo = 368, .membar_hi = 369,
++   .inv_base = 186,
++   .dis_auto_inv = 383,
++   .default_sched_action = 3, /* QMD_INVALIDATE_COPY_SCHEDULE (matches Mesa qmd.rs for reused QMD VAs) */
++};
++
++static const struct nvk_gdq_layout nvk_gdq_v5 = {
++   /* clcdc0qmd.h (QMDV05_00: Blackwell) */
++   .dep_ptr_lo = 384, .dep_ptr_hi = 415,
++   .dep_cnt_lo = 128, .dep_cnt_hi = 143,
++   .dep_act_lo = 337, .dep_act_hi = 339,
++   .dep_pf = 340,
++   .dep_en = 336,
++   .membar_lo = 624, .membar_hi = 625,
++   .inv_base = 472,
++   .dis_auto_inv = 343,
++   .default_sched_action = 1, /* QMD_SCHEDULE (upstream Blackwell k6) */
++};
++
++static const struct nvk_gdq_layout *
++nvk_gdq_layout_for_cls(uint16_t cls)
++{
++   if (cls >= BLACKWELL_COMPUTE_A)
++      return &nvk_gdq_v5;
++   if (cls >= AMPERE_COMPUTE_A && cls < HOPPER_COMPUTE_A)
++      return &nvk_gdq_v3;
++   return NULL;
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ nvk_CmdDispatchBase(VkCommandBuffer commandBuffer,
+                     uint32_t baseGroupX,
+@@ -467,6 +516,7 @@
+    /* 26.3: CS invocations are counted only while a query wants them (upstream, above); NVMTL_GDQ's deferred sum
+     * and its NVMTL_GDQ_OLDMME arm are retired - with no query nothing is pushed here, which is all a chain needs. */
+    const struct nvk_gdq_cfg *gdq = nvk_gdq_cfg();
++   const struct nvk_gdq_layout *gl = nvk_gdq_layout_for_cls(nvk_cmd_buffer_compute_cls(cmd));
+    struct nvk_compute_state *cs = &cmd->state.cs;
+    uint32_t *qmd_map = cs->gdq_qmd_map;
+    nvk_gdq_stat(NVK_GDQ_STAT_DISPATCH);
+@@ -480,7 +530,7 @@
+       !memcmp(cs->gdq_saved_bar, cs->gdq_push_after_disp, bar_dw * 4);
+    /* k7: a chain holding NVMTL_GDQ_RESCAP residents keeps this barrier; the dispatch heads a new chain */
+    const bool gdq_cap = gdq->res && cs->gdq_res_n >= gdq->rescap;
+-   if (gdq->dq && cs->gdq_prev_qmd != NULL && qmd_map != NULL &&
++   if (gdq->dq && gl != NULL && cs->gdq_prev_qmd != NULL && qmd_map != NULL &&
+        cs->gdq_push_after_bar != NULL && !gdq_cap &&
+        cmd->push.start == cs->gdq_push_start &&
+        cmd->push.end == cs->gdq_push_after_bar &&
+@@ -496,7 +546,7 @@
+       cmd->push.last_hdr_dw = cs->gdq_last_hdr_dw;
+ 
+       uint32_t *prev = cs->gdq_prev_qmd;
+-      nvk_gdq_qmd_set(prev, 384, 415, qmd_addr >> 8);   /* DEPENDENT_QMD0_POINTER */
++      nvk_gdq_qmd_set(prev, gl->dep_ptr_lo, gl->dep_ptr_hi, qmd_addr >> 8);   /* DEPENDENT_QMD0_POINTER */
+       /* k7 NVMTL_GDQ_RES: this QMD waits RESIDENT (DEPENDENCE_COUNTER 1) and prev's completion DECREMENTs it.  Its
+        * INVALIDATE_COPY_SCHEDULE goes where the head's PCAS was and the head's 3 dwords move after it (push memory up
+        * to push_mem_limit; nothing was pushed after the head but the barrier just erased): the push tail stays the head's PCAS, and every resident precedes the head in the push buffer.
+@@ -517,35 +567,36 @@
+             cmd->push.last_hdr = cs->gdq_last_hdr;
+             if (cmd->push.limit < cmd->push.end)
+                cmd->push.limit = cmd->push.end;
+-            nvk_gdq_qmd_set(qmd_map, 128, 143, 1);      /* DEPENDENCE_COUNTER */
++            nvk_gdq_qmd_set(qmd_map, gl->dep_cnt_lo, gl->dep_cnt_hi, 1);      /* DEPENDENCE_COUNTER */
+             cs->gdq_res_n++;
+             gdq_res = true;
+          }
+       }
+       if (gdq->res)
+          nvk_gdq_stat(gdq_res ? NVK_GDQ_STAT_RESIDENT : NVK_GDQ_STAT_RES_MISS);
+-      /* DEPENDENT_QMD0_ACTION = 4 DECREMENT_DEPENDENCE (resident successor) or 1 QMD_SCHEDULE (k6) */
+-      nvk_gdq_qmd_set(prev, 337, 339, gdq_res ? 4 : 1);
+-      nvk_gdq_qmd_set(prev, 340, 340, 1);               /* DEPENDENT_QMD0_PREFETCH */
+-      nvk_gdq_qmd_set(prev, 336, 336, 1);               /* DEPENDENT_QMD0_ENABLE */
++      /* DEPENDENT_QMD0_ACTION = 4 DECREMENT_DEPENDENCE (resident successor) or sched_act */
++      const uint32_t sched_act = gdq->action ? gdq->action : gl->default_sched_action;
++      nvk_gdq_qmd_set(prev, gl->dep_act_lo, gl->dep_act_hi, gdq_res ? 4u : sched_act);
++      nvk_gdq_qmd_set(prev, gl->dep_pf, gl->dep_pf, 1);               /* DEPENDENT_QMD0_PREFETCH */
++      nvk_gdq_qmd_set(prev, gl->dep_en, gl->dep_en, 1);               /* DEPENDENT_QMD0_ENABLE */
+       if (!gdq->noinv && gdq->invfull) {
+          /* k5 control: src side of the barrier: the predecessor's writes leave L1 when it completes */
+-         nvk_gdq_qmd_set(prev, 624, 625, gdq->membar);  /* CWD_MEMBAR_TYPE */
++         nvk_gdq_qmd_set(prev, gl->membar_lo, gl->membar_hi, gdq->membar);  /* CWD_MEMBAR_TYPE */
+          /* dst side: what INVALIDATE_SHADER_CACHES + INVALIDATE_TEXTURE_DATA_CACHE did from the push buffer */
+-         nvk_gdq_qmd_set(qmd_map, 472, 475, 0xf);       /* INVALIDATE_TEXTURE_HEADER/SAMPLER/DATA, SHADER_DATA */
+-         nvk_gdq_qmd_set(qmd_map, 477, 477, 1);         /* INVALIDATE_SHADER_CONSTANT_CACHE */
++         nvk_gdq_qmd_set(qmd_map, gl->inv_base, gl->inv_base + 3, 0xf);     /* INVALIDATE_TEXTURE_HEADER/SAMPLER/DATA, SHADER_DATA */
++         nvk_gdq_qmd_set(qmd_map, gl->inv_base + 5, gl->inv_base + 5, 1);   /* INVALIDATE_SHADER_CONSTANT_CACHE */
+       } else if (!gdq->noinv) {
+          /* k6: the erased barrier's own dst side (nvk_gdq_dep_qmd_inv) - only ever SETS bits, never clears NAK's */
+          const uint32_t inv = cs->gdq_bar_qmd_inv;
+-         nvk_gdq_qmd_set(prev, 624, 625, gdq->membar_env ? gdq->membar : cs->gdq_bar_membar);  /* CWD_MEMBAR_TYPE */
++         nvk_gdq_qmd_set(prev, gl->membar_lo, gl->membar_hi, gdq->membar_env ? gdq->membar : cs->gdq_bar_membar);  /* CWD_MEMBAR_TYPE */
+          if (inv & (1u << 2))
+-            nvk_gdq_qmd_set(qmd_map, 474, 474, 1);      /* INVALIDATE_TEXTURE_DATA_CACHE */
++            nvk_gdq_qmd_set(qmd_map, gl->inv_base + 2, gl->inv_base + 2, 1); /* INVALIDATE_TEXTURE_DATA_CACHE */
+          if (inv & (1u << 3))
+-            nvk_gdq_qmd_set(qmd_map, 475, 475, 1);      /* INVALIDATE_SHADER_DATA_CACHE */
++            nvk_gdq_qmd_set(qmd_map, gl->inv_base + 3, gl->inv_base + 3, 1); /* INVALIDATE_SHADER_DATA_CACHE */
+          if (inv & (1u << 5))
+-            nvk_gdq_qmd_set(qmd_map, 477, 477, 1);      /* INVALIDATE_SHADER_CONSTANT_CACHE */
++            nvk_gdq_qmd_set(qmd_map, gl->inv_base + 5, gl->inv_base + 5, 1); /* INVALIDATE_SHADER_CONSTANT_CACHE */
+       } else if (gdq->noinv >= 2) {
+-         nvk_gdq_qmd_set(qmd_map, 343, 343, 1);         /* DISABLE_AUTO_INVALIDATE (negative arm only) */
++         nvk_gdq_qmd_set(qmd_map, gl->dis_auto_inv, gl->dis_auto_inv, 1);   /* DISABLE_AUTO_INVALIDATE (negative arm only) */
+       }
+ 
+       nvk_gdq_stat(NVK_GDQ_STAT_CHAINED);
+@@ -581,9 +632,8 @@
+       __push_immd(p, SUBC_NVC6C0, NVC6C0_SEND_SIGNALING_PCAS2_B, gdq->pcas);
+    }
+ 
+-   /* NVMTL_GDQ: this dispatch heads a possible chain (QMD v5 layout only) */
+-   cs->gdq_prev_qmd = (gdq->dq &&
+-                       nvk_cmd_buffer_compute_cls(cmd) >= BLACKWELL_COMPUTE_A) ? qmd_map : NULL;
++   /* NVMTL_GDQ: this dispatch heads a possible chain (QMD v3.00 Ampere/Ada or QMD v5.00 Blackwell) */
++   cs->gdq_prev_qmd = (gdq->dq && gl != NULL) ? qmd_map : NULL;
+    cs->gdq_push_start = cmd->push.start;
+    cs->gdq_push_after_disp = cmd->push.end;
+    cs->gdq_last_hdr = cmd->push.last_hdr;
+--- a/src/nouveau/vulkan/nvk_device_memory.c
++++ b/src/nouveau/vulkan/nvk_device_memory.c
+@@ -79,8 +79,14 @@
+     * imported memory stays volatile: another process or device reaches it outside our submissions.
+     * NVK_SYSMEM_GPU_UNCACHED=1 restores the volatile mapping everywhere (the speed control). */
+    else {
+-      const char *e = nvmtl_cfg_getenv("NVK_SYSMEM_GPU_UNCACHED");
+-      if (!(e && e[0] == '1'))
++      static int sysmem_uncached = -1;
++      int uc = __atomic_load_n(&sysmem_uncached, __ATOMIC_RELAXED);
++      if (uc < 0) {
++         const char *e = nvmtl_cfg_getenv("NVK_SYSMEM_GPU_UNCACHED");
++         uc = (e && e[0] == '1') ? 1 : 0;
++         __atomic_store_n(&sysmem_uncached, uc, __ATOMIC_RELAXED);
++      }
++      if (!uc)
+          flags |= NVK69_MEM_GPU_CACHED;
+    }
+ 
+@@ -88,8 +94,14 @@
+     * BAR1. Exported/imported memory keeps the old GART placement. NVK_BAR_VRAM=0 restores it everywhere. */
+    if ((type->propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+        (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && handle_types == 0) {
+-      const char *e = nvmtl_cfg_getenv("NVK_BAR_VRAM");
+-      if (!(e && e[0] == '0'))
++      static int bar_vram = -1;
++      int bv = __atomic_load_n(&bar_vram, __ATOMIC_RELAXED);
++      if (bv < 0) {
++         const char *e = nvmtl_cfg_getenv("NVK_BAR_VRAM");
++         bv = (e && e[0] == '0') ? 0 : 1;
++         __atomic_store_n(&bar_vram, bv, __ATOMIC_RELAXED);
++      }
++      if (bv)
+          flags |= NVKMD_MEM_BAR;
+    }
+ 
+--- a/src/nouveau/vulkan/nvk_shader.c
++++ b/src/nouveau/vulkan/nvk_shader.c
+@@ -448,9 +448,14 @@
+       /* Needs to run before load_const_to_scalar.
+        * NVMTL b79 u4: threshold 16, not 32 -- a non-small 17..32 B table (canny's int[8] offsets) went to scratch.
+        * NVMTL_NVK_NO_LCONST16=1 restores 32 (the kill switch; not in the shader cache key, so run it cache-off). */
+-      const char *lc = nvmtl_cfg_getenv("NVMTL_NVK_NO_LCONST16");
+-      NIR_PASS(_, nir, nir_opt_large_constants, NULL,
+-               (lc != NULL && lc[0] == '1') ? 32 : 16);
++      static int no_lconst16 = -1;
++      int nlc = __atomic_load_n(&no_lconst16, __ATOMIC_RELAXED);
++      if (nlc < 0) {
++         const char *lc = nvmtl_cfg_getenv("NVMTL_NVK_NO_LCONST16");
++         nlc = (lc != NULL && lc[0] == '1') ? 1 : 0;
++         __atomic_store_n(&no_lconst16, nlc, __ATOMIC_RELAXED);
++      }
++      NIR_PASS(_, nir, nir_opt_large_constants, NULL, nlc ? 32 : 16);
+    } else {
+       *cbuf_map_out = (struct nvk_cbuf_map) {
+          .cbuf_count = 1,
+@@ -723,6 +728,20 @@
+    return total_size;
+ }
+ 
++static char nvk_dump_shader_dir_buf[384];
++static bool nvk_dump_shader_dir_on;
++static pthread_once_t nvk_dump_shader_dir_once = PTHREAD_ONCE_INIT;
++
++static void
++nvk_dump_shader_dir_init(void)
++{
++   const char *dir = nvmtl_cfg_getenv("NVK_DUMP_SHADER_DIR");
++   if (dir && dir[0]) {
++      snprintf(nvk_dump_shader_dir_buf, sizeof nvk_dump_shader_dir_buf, "%s", dir);
++      nvk_dump_shader_dir_on = true;
++   }
++}
++
+ static VkResult
+ nvk_shader_upload(struct nvk_device *dev, struct nvk_shader *shader)
+ {
+@@ -758,9 +777,21 @@
+    if (has_mesh_gs_sph)
+       memcpy(data + gs_hdr_offset, shader->info.mesh.gs_hdr, hdr_size);
+    {  // instrument: dump the exact code bytes for nvdisasm -b SM120 on the test machine
+-      const char *dir = nvmtl_cfg_getenv("NVK_DUMP_SHADER_DIR");
+-      if (dir) { static int n; char path[512]; snprintf(path, sizeof path, "%s/%s_%d.bin", dir, _mesa_shader_stage_to_string(shader->info.stage), n++);
+-         FILE *f = fopen(path, "wb"); if (f) { fwrite(shader->code_ptr, 1, shader->code_size, f); fclose(f); fprintf(stderr, "nvk: wrote %s (%u B, hdr_offset %u code_offset %u)\n", path, shader->code_size, (unsigned)hdr_offset, (unsigned)code_offset); } }
++      pthread_once(&nvk_dump_shader_dir_once, nvk_dump_shader_dir_init);
++      if (nvk_dump_shader_dir_on) {
++         static int n;
++         const int idx = __atomic_fetch_add(&n, 1, __ATOMIC_RELAXED);
++         char path[512];
++         snprintf(path, sizeof path, "%s/%s_%d.bin", nvk_dump_shader_dir_buf,
++                  _mesa_shader_stage_to_string(shader->info.stage), idx);
++         FILE *f = fopen(path, "wb");
++         if (f) {
++            fwrite(shader->code_ptr, 1, shader->code_size, f);
++            fclose(f);
++            fprintf(stderr, "nvk: wrote %s (%u B, hdr_offset %u code_offset %u)\n",
++                    path, shader->code_size, (unsigned)hdr_offset, (unsigned)code_offset);
++         }
++      }
+    }
+    if (shader->data_size > 0)
+       memcpy(data + data_offset, shader->data_ptr, shader->data_size);
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h
+@@ -48,6 +48,9 @@
+     * boostRenewNs is the monotonic time before which a submit does not ask again. */
+    int boostMode;
+    uint64_t boostRenewNs;
++   bool boostActive;
++   uint64_t boostAcCheckNs;
++   int boostAcCached;
+ 
+    uint32_t numClasses;
+    uint32_t *classList;
+@@ -73,6 +76,7 @@
+ struct nvkmd_nvrm_dev {
+    struct nvkmd_dev base;
+    struct hash_table *mappings;
++   simple_mtx_t mappings_mutex;
+    /* b73 ONE graphics non-stall event per device (patch_evdev.py): engine-wide in RM, so per-channel events only
+     * multiplied RM's per-interrupt list walk. Waits sleep on osEvent (kext selector 6). -1 / 0 = none. */
+    int osEvent;
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_dev.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_dev.c
+@@ -35,6 +35,7 @@
+     * list here); a zeroed list head made the first allocation write through NULL+8 in nvk_upload_queue_init. */
+    list_inithead(&dev->base.mems);
+    simple_mtx_init(&dev->base.mems_mutex, mtx_plain);
++   simple_mtx_init(&dev->mappings_mutex, mtx_plain);
+ 
+    dev->mappings = _mesa_hash_table_create(NULL, _mesa_hash_pointer, _mesa_key_pointer_equal);
+    if (dev->mappings == NULL) {
+@@ -84,6 +85,7 @@
+ 
+    if (dev->mappings != NULL)
+       _mesa_hash_table_destroy(dev->mappings, NULL);
++   simple_mtx_destroy(&dev->mappings_mutex);
+ 
+    if (dev->hEvent != 0) {   /* b73 device event */
+       struct NvRmApi rm;
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_mem.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_mem.c
+@@ -450,7 +450,10 @@
+                        (unsigned long long)mem->base.size_B, mem->isSystemMem ? "system" : "vidmem", nvRes);
+    }
+ 
+-   if (_mesa_hash_table_insert(dev->mappings, mapping->address, mapping) == NULL) {
++   simple_mtx_lock(&dev->mappings_mutex);
++   struct hash_entry *ent = _mesa_hash_table_insert(dev->mappings, mapping->address, mapping);
++   simple_mtx_unlock(&dev->mappings_mutex);
++   if (ent == NULL) {
+    	nvRmApiUnmapMemory(&rm, pdev->hSubdevice, mem->hMemoryPhys, 0, mapping);
+       free(mapping);
+       return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
+@@ -475,23 +478,29 @@
+    if (mem->hostPtr)
+       return;   /* b72 host-pointer import: the caller's pages were never mapped by us */
+ 
++   simple_mtx_lock(&dev->mappings_mutex);
+    struct hash_entry *ent = _mesa_hash_table_search(dev->mappings, map);
+-   if (ent == NULL) {
++   NvRmApiMapping *mapping = NULL;
++   if (ent != NULL) {
++      mapping = ent->data;
++      /* Drop the table's reference before unmapping/freeing: a later lookup of the same
++       * address would otherwise return this freed mapping and free it again,
++       * corrupting the heap when device creation fails and tears the mappings
++       * down (every process that enumerates Metal devices then aborts in malloc). */
++      _mesa_hash_table_remove(dev->mappings, ent);
++   }
++   simple_mtx_unlock(&dev->mappings_mutex);
++
++   if (mapping == NULL) {
+       fprintf(stderr, "[!] ent == NULL\n");
+       return;
+    }
+-   NvRmApiMapping *mapping = ent->data;
+ 
+    NV_STATUS nvRes = nvRmApiUnmapMemory(&rm, pdev->hSubdevice, mem->hMemoryPhys, 0, mapping);
+    if (nvRes != NV_OK) {
+       fprintf(stderr, "[!] nvRes: %#x\n", nvRes);
+    }
+ 
+-   /* Drop the table's reference before freeing: a later lookup of the same
+-    * address would otherwise return this freed mapping and free it again,
+-    * corrupting the heap when device creation fails and tears the mappings
+-    * down (every process that enumerates Metal devices then aborts in malloc). */
+-   _mesa_hash_table_remove(dev->mappings, ent);
+    free(mapping);
+ }
+ 
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
+@@ -16,7 +16,11 @@
+ #include "vk_log.h"
+ 
+ #include <string.h>
++#include <sys/types.h>
++#include <sys/sysctl.h>
+ 
++static bool nvkmd_nvrm_on_battery(struct nvkmd_nvrm_pdev *pdev, uint64_t now);
++
+ #include "class/cl0080.h" // NV01_DEVICE_0
+ #include "class/cl2080.h" // NV20_SUBDEVICE_0
+ #include "class/cl90f1.h" // FERMI_VASPACE_A
+@@ -659,12 +663,18 @@
+       pdev->boostMode = bv == '0' ? NVKMD_NVRM_BOOST_OFF : (bv == 'h' || bv == 'H') ? NVKMD_NVRM_BOOST_HOLD : NVKMD_NVRM_BOOST_BURST;
+    }
+    if (pdev->boostMode == NVKMD_NVRM_BOOST_HOLD) {
+-      NV2080_CTRL_PERF_BOOST_PARAMS bp = {
+-         .flags = NV2080_CTRL_PERF_BOOST_FLAGS_CMD_BOOST_TO_MAX | (NV2080_CTRL_PERF_BOOST_FLAGS_CUDA_YES << 4),   /* 0x12 */
+-         .duration = NV2080_CTRL_PERF_BOOST_DURATION_INFINITE,
+-      };
+-      NV_STATUS bs = nvRmApiControl(&rm, pdev->hSubdevice, NV2080_CTRL_CMD_PERF_BOOST, &bp, sizeof bp);
+-      if (nvkmd_nvrm_diag_on()) fprintf(stderr, "nvrm: PERF_BOOST flags 0x%x INFINITE rc 0x%x\n", (unsigned)bp.flags, (unsigned)bs);
++      if (!nvkmd_nvrm_on_battery(pdev, os_time_get_nano())) {
++         NV2080_CTRL_PERF_BOOST_PARAMS bp = {
++            .flags = NV2080_CTRL_PERF_BOOST_FLAGS_CMD_BOOST_TO_MAX | (NV2080_CTRL_PERF_BOOST_FLAGS_CUDA_YES << 4),   /* 0x12 */
++            .duration = NV2080_CTRL_PERF_BOOST_DURATION_INFINITE,
++         };
++         NV_STATUS bs = nvRmApiControl(&rm, pdev->hSubdevice, NV2080_CTRL_CMD_PERF_BOOST, &bp, sizeof bp);
++         if (bs == NV_OK)
++            __atomic_store_n(&pdev->boostActive, true, __ATOMIC_RELAXED);
++         if (nvkmd_nvrm_diag_on()) fprintf(stderr, "nvrm: PERF_BOOST flags 0x%x INFINITE rc 0x%x\n", (unsigned)bp.flags, (unsigned)bs);
++      } else if (nvkmd_nvrm_diag_on()) {
++         fprintf(stderr, "nvrm: PERF_BOOST hold deferred (on battery)\n");
++      }
+    } else if (nvkmd_nvrm_diag_on()) {
+       fprintf(stderr, "nvrm: PERF_BOOST %s\n", pdev->boostMode == NVKMD_NVRM_BOOST_BURST ? "per burst of work" : "off");
+    }
+@@ -809,13 +819,85 @@
+ #define NVKMD_NVRM_BOOST_LEASE_S   3
+ #define NVKMD_NVRM_BOOST_RENEW_NS  1000000000ull
+ 
++static bool
++nvkmd_nvrm_on_battery(struct nvkmd_nvrm_pdev *pdev, uint64_t now)
++{
++   /* boostAcCached: 0 = uninit (treat as AC), 1 = battery, 2 = AC, 3 = NVRM_610_BOOST_BATT=1 override. */
++   int cached = __atomic_load_n(&pdev->boostAcCached, __ATOMIC_RELAXED);
++   if (cached == 3)
++      return false;
++
++   uint64_t due = __atomic_load_n(&pdev->boostAcCheckNs, __ATOMIC_RELAXED);
++   if (due == 0 || now >= due) {
++      /* Poll power source at most once every 2s across threads; check BOOST_BATT once per pdev. */
++      const uint64_t next = now + 2000000000ull;
++      if (__atomic_compare_exchange_n(&pdev->boostAcCheckNs, &due, next ? next : 1ull, false,
++                                      __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++         if (cached == 0) {
++            const int ov = nvrm610_value("BOOST_BATT");
++            if (ov == '1' || ov == 'y' || ov == 'Y') {
++               __atomic_store_n(&pdev->boostAcCached, 3, __ATOMIC_RELAXED);
++               return false;
++            }
++         }
++         int ac = -1;
++         size_t sz = sizeof ac;
++         if (sysctlbyname("debug.nvrm_tgp_ac", &ac, &sz, NULL, 0) != 0 || (ac != 0 && ac != 1)) {
++            sz = sizeof ac;
++            if (sysctlbyname("debug.hwpfix_ac", &ac, &sz, NULL, 0) != 0 || (ac != 0 && ac != 1))
++               ac = 1;
++         }
++         __atomic_store_n(&pdev->boostAcCached, ac ? 2 : 1, __ATOMIC_RELAXED);
++      }
++      cached = __atomic_load_n(&pdev->boostAcCached, __ATOMIC_RELAXED);
++   }
++   return cached == 1;
++}
++
+ void
+ nvkmd_nvrm_boost_burst(struct nvkmd_nvrm_pdev *pdev)
+ {
+-   if (pdev->boostMode != NVKMD_NVRM_BOOST_BURST)
++   const int mode = __atomic_load_n(&pdev->boostMode, __ATOMIC_RELAXED);
++   if (mode != NVKMD_NVRM_BOOST_BURST && mode != NVKMD_NVRM_BOOST_HOLD)
+       return;
+ 
+    const uint64_t now = os_time_get_nano();
++   if (nvkmd_nvrm_on_battery(pdev, now)) {
++      if (__atomic_exchange_n(&pdev->boostActive, false, __ATOMIC_RELAXED)) {
++         struct NvRmApi rm;
++         nvkmd_nvrm_dev_api_ctl(pdev, &rm);
++         NV2080_CTRL_PERF_BOOST_PARAMS bp = {
++            .flags = NV2080_CTRL_PERF_BOOST_FLAGS_CMD_CLEAR,
++            .duration = 0,
++         };
++         nvRmApiControl(&rm, pdev->hSubdevice, NV2080_CTRL_CMD_PERF_BOOST, &bp, sizeof bp);
++         __atomic_store_n(&pdev->boostRenewNs, 0, __ATOMIC_RELAXED);
++      }
++      return;
++   }
++
++   if (mode == NVKMD_NVRM_BOOST_HOLD) {
++      if (__atomic_load_n(&pdev->boostActive, __ATOMIC_RELAXED))
++         return;
++      if (__atomic_exchange_n(&pdev->boostActive, true, __ATOMIC_RELAXED))
++         return;
++      struct NvRmApi rm;
++      nvkmd_nvrm_dev_api_ctl(pdev, &rm);
++      NV2080_CTRL_PERF_BOOST_PARAMS bp = {
++         .flags = NV2080_CTRL_PERF_BOOST_FLAGS_CMD_BOOST_TO_MAX |
++                  (NV2080_CTRL_PERF_BOOST_FLAGS_CUDA_YES << 4),   /* 0x12 */
++         .duration = NV2080_CTRL_PERF_BOOST_DURATION_INFINITE,
++      };
++      NV_STATUS bs = nvRmApiControl(&rm, pdev->hSubdevice, NV2080_CTRL_CMD_PERF_BOOST, &bp, sizeof bp);
++      if (bs != NV_OK) {
++         __atomic_store_n(&pdev->boostActive, false, __ATOMIC_RELAXED);
++         __atomic_store_n(&pdev->boostMode, NVKMD_NVRM_BOOST_OFF, __ATOMIC_RELAXED);
++         if (nvkmd_nvrm_diag_on())
++            fprintf(stderr, "nvrm: PERF_BOOST hold refused (rc 0x%x), not asking again\n", (unsigned)bs);
++      }
++      return;
++   }
++
+    uint64_t due = __atomic_load_n(&pdev->boostRenewNs, __ATOMIC_RELAXED);
+    if (now < due)
+       return;
+@@ -831,7 +913,9 @@
+       .duration = NVKMD_NVRM_BOOST_LEASE_S,
+    };
+    NV_STATUS bs = nvRmApiControl(&rm, pdev->hSubdevice, NV2080_CTRL_CMD_PERF_BOOST, &bp, sizeof bp);
+-   if (bs != NV_OK) {
++   if (bs == NV_OK) {
++      __atomic_store_n(&pdev->boostActive, true, __ATOMIC_RELAXED);
++   } else {
+       /* Not supported here: stop asking rather than fail every second. */
+       __atomic_store_n(&pdev->boostMode, NVKMD_NVRM_BOOST_OFF, __ATOMIC_RELAXED);
+       if (nvkmd_nvrm_diag_on())
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c
+@@ -111,6 +111,7 @@
+ 			break;
+ 		default:
+ 			fprintf(stderr, "[!] unsupported pte_kind(%#x)\n", pte_kind);
++			FREE(va);
+       /* NVMTL apps-rmreason: the RM status rides back in the VkResult's message, not only on a stderr nobody reads */
+ 			return vk_errorf(log_obj, VK_ERROR_UNKNOWN, "NV50_MEMORY_VIRTUAL: unsupported pte_kind %#x", pte_kind);
+ 	}
+@@ -122,13 +123,13 @@
+       /* NVMTL apps-rmreason: the RM status rides back in the VkResult's message, not only on a stderr nobody reads */
+       return vk_errorf(log_obj, VK_ERROR_UNKNOWN, "nvRmApiAlloc(NV50_MEMORY_VIRTUAL, pte_kind %#x) -> NV_STATUS %#x", pte_kind, nvRes);
+    }
++   va->hMemoryVirt = hMemoryVirt;
+    if (pte_kind != 0 && params.format != pte_kind) {
+       fprintf(stderr, "[!] params.format(%#x) != pte_kind(%#x)\n", params.format, pte_kind);
+       nvkmd_va_free(&va->base);
+       /* NVMTL apps-rmreason: the RM status rides back in the VkResult's message, not only on a stderr nobody reads */
+       return vk_errorf(log_obj, VK_ERROR_UNKNOWN, "NV50_MEMORY_VIRTUAL: RM gave format %#x for pte_kind %#x", params.format, pte_kind);
+    }
+-   va->hMemoryVirt = hMemoryVirt;
+    va->base.addr = params.offset;
+ 
+    *va_out = &va->base;
+--- a/src/nouveau/vulkan/nvmtl_cfg.h
++++ b/src/nouveau/vulkan/nvmtl_cfg.h
+@@ -2,23 +2,33 @@
+  * ("NAME=value" lines) when the env var is unset, so WindowServer (no shell env) can bisect the r3 hang. */
+ #ifndef NVMTL_CFG_H
+ #define NVMTL_CFG_H
++#include <pthread.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++
++static char nvmtl_cfg_conf[8192];
++static pthread_once_t nvmtl_cfg_once = PTHREAD_ONCE_INIT;
++
++static void __attribute__((unused)) nvmtl_cfg_load_once(void)
++{
++   FILE *f = fopen("/Library/GPUBundles/nvmtl/nvrm610.conf", "r");
++   if (f) {
++      size_t n = fread(nvmtl_cfg_conf, 1, sizeof nvmtl_cfg_conf - 1, f);
++      nvmtl_cfg_conf[n] = 0;
++      fclose(f);
++   }
++}
++
+ static inline const char *nvmtl_cfg_getenv(const char *name)
+ {
+    const char *e = getenv(name);
+    if (e) return e;
+-   static char conf[8192]; static int loaded;
+-   if (!loaded) {
+-      loaded = 1;
+-      FILE *f = fopen("/Library/GPUBundles/nvmtl/nvrm610.conf", "r");
+-      if (f) { size_t n = fread(conf, 1, sizeof conf - 1, f); conf[n] = 0; fclose(f); }
+-   }
++   pthread_once(&nvmtl_cfg_once, nvmtl_cfg_load_once);
+    char key[96]; snprintf(key, sizeof key, "%s=", name);
+-   const char *h = strstr(conf, key);
+-   if (!h || (h != conf && h[-1] != '\n')) return NULL;
+-   static char val[8][64]; static unsigned vi; char *v = val[vi++ % 8]; size_t i = 0; h += strlen(key);
++   const char *h = strstr(nvmtl_cfg_conf, key);
++   if (!h || (h != nvmtl_cfg_conf && h[-1] != '\n')) return NULL;
++   static _Thread_local char val[8][64]; static _Thread_local unsigned vi; char *v = val[vi++ % 8]; size_t i = 0; h += strlen(key);
+    while (h[i] && h[i] != '\n' && i < 63) { v[i] = h[i]; i++; }
+    v[i] = 0;
+    fprintf(stderr, "nvk-cfg: %s=%s (nvrm610.conf)\n", name, v);

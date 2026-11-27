@@ -225,9 +225,10 @@ static volatile unsigned long gNvIsrCount = 0, gNvIsrHandled = 0;
 // Read from a shell (also over SSH while the screen is frozen): do GPU interrupts still arrive and get handled?
 SYSCTL_QUAD(_debug, OID_AUTO, nvrm_isr_count, CTLFLAG_RD, (int64_t *)&gNvIsrCount, "GPU MSIs taken");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrm_isr_handled, CTLFLAG_RD, (int64_t *)&gNvIsrHandled, "GPU MSIs RM claimed");
-static volatile SInt64 gNvEvtPosts = 0, gNvEvtMatched = 0, gNvEvtWaits = 0, gNvEvtSlept = 0;
+static volatile SInt64 gNvEvtPosts = 0, gNvEvtMatched = 0, gNvEvtWaits = 0, gNvEvtSlept = 0, gNvEvtWakes = 0;
 SYSCTL_QUAD(_debug, OID_AUTO, nvrm_evt_posts, CTLFLAG_RD, (int64_t *)&gNvEvtPosts, "RM events posted to user clients");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrm_evt_waits, CTLFLAG_RD, (int64_t *)&gNvEvtWaits, "user event waits");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrm_evt_wakes, CTLFLAG_RD, (int64_t *)&gNvEvtWakes, "RM events that actually woke a waiting user client");
 
 // System sleep gate, the nv_system_pm_lock of kernel-open/nvidia/nv.c. Linux freezes user space before suspend and
 // still takes that lock in every ioctl; macOS freezes nothing, so on wake WindowServer and Metal apps called into RM
@@ -310,6 +311,7 @@ static inline void nvu_memcpy(void *d, const void *s, size_t n) { __asm__ __vola
 #define NV_XNU_MAX_CLIENTS 32768
 class NVRMUserClient;
 static NVRMUserClient *gNvClients[NV_XNU_MAX_CLIENTS];
+static int             gNvClientsHigh = 0;
 static IOLock         *gNvClientsLock = NULL;
 #include <kern/clock.h>
 #if defined(NM_ERA) && NM_ERA < 1010
@@ -440,6 +442,8 @@ private:
     static IOReturn sForgetToken(OSObject *target, void *reference, IOExternalMethodArguments *args);
 public:
     volatile UInt32 fEvtSeq = 0;
+    volatile SInt32 fEvtWaiters = 0;
+    volatile SInt32 fEvtArmed = 0;
     UInt32 fEvtMagic = 0x4e564556u;
     static NVRMUserClient *fromNvfp(nv_file_private_t *p);
     int  pid() const { return fPid; }
@@ -455,8 +459,8 @@ extern "C" nv_file_private_t *nv_xnu_lookup_fd(NvS32 fd, void **priv, NvBool *is
     int pid = proc_selfpid();
     NVRMUserClient *c = NULL;
     IOLockLock(gNvClientsLock);
-    for (int i = 0; i < NV_XNU_MAX_CLIENTS && !c; i++) { NVRMUserClient *k = gNvClients[i]; if (k && k->pid() == pid && k->boundFd() == (int)fd) c = k; }
-    for (int i = 0; i < NV_XNU_MAX_CLIENTS && !c; i++) { NVRMUserClient *k = gNvClients[i]; if (k && k->pid() == pid && !k->everBound() && k->index() == (int)fd) c = k; }
+    for (int i = 0; i < gNvClientsHigh && !c; i++) { NVRMUserClient *k = gNvClients[i]; if (k && k->pid() == pid && k->boundFd() == (int)fd) c = k; }
+    for (int i = 0; i < gNvClientsHigh && !c; i++) { NVRMUserClient *k = gNvClients[i]; if (k && k->pid() == pid && !k->everBound() && k->index() == (int)fd) c = k; }
     // The caller keeps this client until nv_xnu_put_client. Taken under the table lock: clientClose empties the slot
     // under the same lock, so a client still in the table cannot have been freed.
     if (c && c->cleaned()) c = NULL;
@@ -741,6 +745,7 @@ bool NVRM::startGPU(IOService *provider)
             sysctlsUp = true;
             sysctl_register_oid(&sysctl__debug_nvrm_isr_count); sysctl_register_oid(&sysctl__debug_nvrm_isr_handled);
             sysctl_register_oid(&sysctl__debug_nvrm_evt_posts); sysctl_register_oid(&sysctl__debug_nvrm_evt_waits);
+            sysctl_register_oid(&sysctl__debug_nvrm_evt_wakes);
             sysctl_register_oid(&sysctl__debug_nvrm_pm_waited);
         }
     }
@@ -1061,7 +1066,10 @@ void NVRM::bootHoldCap(thread_call_param_t p0, thread_call_param_t)
 static bool nvrmNoDisplayAnywhere()
 {
     int counts[8]; unsigned n = 0;
-    if (OSIterator *it = IOService::getMatchingServices(IOService::serviceMatching("NVRMDisplay"))) {
+    OSDictionary *m = IOService::serviceMatching("NVRMDisplay");
+    OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr;
+    OSSafeReleaseNULL(m);
+    if (it) {
         while (OSObject *o = it->getNextObject()) {
             IOService *sv = OSDynamicCast(IOService, o);
             if (!sv || n >= 8) continue;
@@ -1183,12 +1191,17 @@ void NVRM::autoGo(void *p0, wait_result_t)
             const uint64_t bar1MB = s->fNv.bars[NV_GPU_BAR_INDEX_FB].size >> 20;
             if (!s->fBar1Placed && bar1MB < 512) why = "BAR1 not placed and below 512 MB (small firmware window)";
             else if (!s->fBar1Placed) LOG("auto-go: BAR1 not placed (%llu MB) - flip allowed", bar1MB);
-            if (!why) if (OSIterator *it = IOService::getMatchingServices(IOService::serviceMatching("IOAccelerator"))) {
-                while (OSObject *o = it->getNextObject()) {
-                    const char *cn = o->getMetaClass()->getClassName();
-                    if (cn && strncmp(cn, "NV", 2)) { why = "another GPU's accelerator is running"; LOG("auto-go: accelerator %s present", cn); break; }
+            if (!why) {
+                OSDictionary *m = IOService::serviceMatching("IOAccelerator");
+                OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr;
+                OSSafeReleaseNULL(m);
+                if (it) {
+                    while (OSObject *o = it->getNextObject()) {
+                        const char *cn = o->getMetaClass()->getClassName();
+                        if (cn && strncmp(cn, "NV", 2)) { why = "another GPU's accelerator is running"; LOG("auto-go: accelerator %s present", cn); break; }
+                    }
+                    it->release();
                 }
-                it->release();
             }
             if (why) {
                 LOG("auto-go: zero-copy flip NOT started: %s; the copy path stays (as -nvrmnoflip)", why);
@@ -1371,7 +1384,10 @@ static bool nvrmAbove4GRouted(UInt64 ownBar3)
 {
     if (ownBar3 >= (4ULL << 30)) return true;
     bool above = false;
-    if (OSIterator *it = IOService::getMatchingServices(IOService::serviceMatching("IOPCIDevice"))) {
+    OSDictionary *m = IOService::serviceMatching("IOPCIDevice");
+    OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr;
+    OSSafeReleaseNULL(m);
+    if (it) {
         while (!above) {
             IOService *d = OSDynamicCast(IOService, it->getNextObject());
             if (!d) break;
@@ -1852,8 +1868,13 @@ IOReturn NVRM::go(uint32_t pass)
             if (!rm_init_event_locks(NULL, nv_get_ctl_state())) { LOG("rm_init_event_locks(ctl) FAILED"); return kIOReturnError; }
             if (!rm_init_event_locks(NULL, nv))                 { LOG("rm_init_event_locks(gpu) FAILED"); return kIOReturnError; }
             LOG("event locks created for the control device and the GPU");
-            rm_write_registry_string(NULL, NULL, "RmMsg", ":", 1);
-            rm_write_registry_dword(NULL, NULL, "ResmanDebugLevel", 0);
+            {
+                UInt32 diag = 0;
+                if (PE_parse_boot_argn("nvrmdiag", &diag, sizeof diag) && diag) {
+                    rm_write_registry_string(NULL, NULL, "RmMsg", ":", 1);
+                    rm_write_registry_dword(NULL, NULL, "ResmanDebugLevel", 0);
+                }
+            }
             // Tell a wedged GSP from a slow one: with classification on, an RPC that times out while the GSP heartbeat is
             // dead fails the GPU at the first timeout instead of the third (see nvrmGspTimeoutFatal). A live heartbeat keeps
             // the RM's own count. Set before nvregdwords so RmGspTimeoutClassification=0 there still wins.
@@ -2155,7 +2176,7 @@ extern "C" { void nvkms_xnu_suspend(NvU32 gpuId); void nvkms_xnu_resume(NvU32 gp
 
 IOReturn NVRM::setPowerState(unsigned long ordinal, IOService *device)
 {
-    nv_xnu_power_refresh();        // a wake can be a change of power source; this runs before the firmware asks
+    if (ordinal != 0) nv_xnu_power_refresh();   // a wake can be a change of power source; skip on sleep
     const SInt32 pm = OSAddAtomic(0, &fGpuPm);
     if (ordinal == 0 && pm == kGpuPmRunning && fAdapter) gpuSuspend();
     else if (ordinal != 0 && pm == kGpuPmSuspended) { nv_rtd3_before_system_resume(); gpuResume(); }
@@ -2178,8 +2199,8 @@ void NVRM::gpuSuspend()
     // NVKMS first: once it is suspended no thread is inside it, so none can hold gKmsLock while it waits at the RM
     // gate (closing the gate first deadlocked against an NVKMS ioctl calling into RM).
     nvkms_xnu_suspend(fNv.gpu_id);
-    const int busy = nv_xnu_pm_close(10000);
-    if (busy) LOG("sleep #%u: %d RM call(s) still running after 10 s - suspending anyway", fPmCycles, busy);
+    const int busy = nv_xnu_pm_close(3000);
+    if (busy) LOG("sleep #%u: %d RM call(s) still running after 3 s - suspending anyway", fPmCycles, busy);
     // nv_preempt_user_channels(): with every VRAM allocation preserved, user channels must be idle and stopped
     // while their memory is copied out, and restarted once it is back.
     NV_STATUS cst = rm_stop_user_channels(NULL, &fNv);
@@ -2531,15 +2552,19 @@ bool NVRMUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 ty
     const bool systemCaller = kauth_getuid() < 500;
     int used = 0, mine = 0, slot = -1;
     IOLockLock(gNvClientsLock);
-    for (int i = 0; i < NV_XNU_MAX_CLIENTS; i++) {
+    for (int i = 0; i < gNvClientsHigh; i++) {
         NVRMUserClient *k = gNvClients[i];
         if (!k) { if (slot < 0) slot = i; continue; }
         used++;
         if (k->fPid == pid) mine++;
     }
+    if (slot < 0 && gNvClientsHigh < NV_XNU_MAX_CLIENTS) slot = gNvClientsHigh;
     const bool overPid = mine >= kNvClientsPerPid;
     const bool overShared = !systemCaller && used >= NV_XNU_MAX_CLIENTS - kNvClientsReserved;
-    if (slot >= 0 && !overPid && !overShared) { gNvClients[slot] = this; fFd = slot; }
+    if (slot >= 0 && !overPid && !overShared) {
+        gNvClients[slot] = this; fFd = slot;
+        if (slot >= gNvClientsHigh) gNvClientsHigh = slot + 1;
+    }
     IOLockUnlock(gNvClientsLock);
     if (overPid || overShared) {
         static unsigned quotaLogged;
@@ -2567,7 +2592,13 @@ IOReturn NVRMUserClient::clientClose(void)
     // One winner only: this was a plain bool test-and-set, so two closes could both run the teardown.
     if (OSCompareAndSwap(0, 1, &fCleaned)) {
         Gate g(fGate);
-        if (gNvClientsLock && fFd >= 0) { IOLockLock(gNvClientsLock); gNvClients[fFd] = NULL; nv_pm_close(fPm); IOLockUnlock(gNvClientsLock); }
+        if (gNvClientsLock && fFd >= 0) {
+            IOLockLock(gNvClientsLock);
+            gNvClients[fFd] = NULL;
+            while (gNvClientsHigh > 0 && !gNvClients[gNvClientsHigh - 1]) gNvClientsHigh--;
+            nv_pm_close(fPm);
+            IOLockUnlock(gNvClientsLock);
+        }
         if (fOwner) { NvXnuPmUse pmUse; rm_cleanup_file_private(NULL, nvState(), &fNvfp); }
         // The ranges are NOT freed here. clientClose can run while another thread is inside
         // clientMemoryForType, which reads this array and hands its entries to
@@ -2814,14 +2845,21 @@ extern "C" void NV_API_CALL nv_post_event(nv_event_t *event, NvHandle hEvent, Nv
 {
     const SInt64 k = OSIncrementAtomic64(&gNvEvtPosts);
     NVRMUserClient *c = event ? NVRMUserClient::fromNvfp(event->nvfp) : NULL;
-    if (c) { OSIncrementAtomic64(&gNvEvtMatched); OSIncrementAtomic((volatile SInt32 *)&c->fEvtSeq); thread_wakeup((event_t)&c->fEvtSeq); }
-    if (k == 999 || k == 99999 || k == 999999)
+    if (c) {
+        OSIncrementAtomic64(&gNvEvtMatched);
+        OSIncrementAtomic((volatile SInt32 *)&c->fEvtSeq);
+        if (__atomic_load_n(&c->fEvtWaiters, __ATOMIC_ACQUIRE) > 0 && OSCompareAndSwap(1, 0, &c->fEvtArmed)) {
+            thread_wakeup((event_t)&c->fEvtSeq);
+            OSIncrementAtomic64(&gNvEvtWakes);
+        }
+    }
+    if (nv_xnu_chat() && (k == 999 || k == 99999 || k == 999999))
         OSReportWithBacktrace("NVRM-xnu: post #%lld caller chain (nv_post_event at %p, isr-thread %d)", (long long)k + 1,
                               (void *)&nv_post_event, current_thread() == nv_xnu_isr_thread);
-    if (k < 4 || ((k + 1) & 0x3FFF) == 0)
-        kprintf("NVRM-xnu: nv_post_event #%lld hEvent 0x%x index %u -> %s | matched %lld, waits %lld, slept %lld\n",
+    if (k < 4 || (nv_xnu_chat() && ((k + 1) & 0x3FFF) == 0))
+        kprintf("NVRM-xnu: nv_post_event #%lld hEvent 0x%x index %u -> %s | matched %lld, waits %lld, wakes %lld, slept %lld\n",
                 (long long)k + 1, hEvent, index, c ? "connection woken" : "no connection", (long long)gNvEvtMatched,
-                (long long)gNvEvtWaits, (long long)gNvEvtSlept);
+                (long long)gNvEvtWaits, (long long)gNvEvtWakes, (long long)gNvEvtSlept);
 }
 IOReturn NVRMUserClient::sWaitEvent(OSObject *target, void *reference, IOExternalMethodArguments *args)
 {
@@ -2838,10 +2876,17 @@ IOReturn NVRMUserClient::sWaitEvent(OSObject *target, void *reference, IOExterna
             // result it could not already have seen.
             OSDecrementAtomic(&gNvEvtSleepers);
         } else {
-            assert_wait_timeout((event_t)&me->fEvtSeq, THREAD_ABORTSAFE, (uint32_t)us, NSEC_PER_USEC);
-            if (me->fEvtSeq != seen) thread_wakeup((event_t)&me->fEvtSeq);
-            OSIncrementAtomic64(&gNvEvtSlept);
-            (void)thread_block(THREAD_CONTINUE_NULL);
+            OSIncrementAtomic(&me->fEvtWaiters);
+            __sync_synchronize();
+            if (__atomic_load_n(&me->fEvtSeq, __ATOMIC_ACQUIRE) == seen) {
+                assert_wait_timeout((event_t)&me->fEvtSeq, THREAD_ABORTSAFE, (uint32_t)us, NSEC_PER_USEC);
+                __atomic_store_n(&me->fEvtArmed, 1, __ATOMIC_RELEASE);
+                __sync_synchronize();
+                if (__atomic_load_n(&me->fEvtSeq, __ATOMIC_ACQUIRE) != seen) thread_wakeup((event_t)&me->fEvtSeq);
+                OSIncrementAtomic64(&gNvEvtSlept);
+                (void)thread_block(THREAD_CONTINUE_NULL);
+            }
+            OSDecrementAtomic(&me->fEvtWaiters);
             OSDecrementAtomic(&gNvEvtSleepers);
         }
     }
@@ -2859,8 +2904,10 @@ IOReturn NVRMUserClient::sBindFd(OSObject *target, void *reference, IOExternalMe
     // two connections answered for one fd and the Vulkan device in WindowServer could not be created.
     const int64_t v = (int64_t)args->scalarInput[0];
     if (v > 0x7FFFFFFFLL || v < -0x80000000LL) return kIOReturnBadArgument;
+    if (gNvClientsLock) IOLockLock(gNvClientsLock);
     me->fBound = (int)v;
     me->fEverBound = true;
+    if (gNvClientsLock) IOLockUnlock(gNvClientsLock);
     // A stale mapping context is cleared when the connection is bound to a real fd, the only point where it
     // could be used for a new mapping. Not on detach (a negative value): the userland driver detaches a
     // connection it keeps alive for mappings that are still live, and clearing the context there left those
@@ -2886,10 +2933,12 @@ IOReturn NVRMUserClient::sEsc(OSObject *target, void *reference, IOExternalMetho
     uint32_t cmd = (uint32_t)args->scalarInput[0];
     uint32_t size = args->structureInputDescriptor ? (uint32_t)args->structureInputDescriptor->getLength() : args->structureInputSize;
     if (size == 0 || size > (1u << 20)) return kIOReturnBadArgument;
-    void *buf = kern_os_malloc(size);
+    uint8_t stackBuf[512];
+    void *heapBuf = (size > sizeof(stackBuf)) ? kern_os_malloc(size) : nullptr;
+    void *buf = (size <= sizeof(stackBuf)) ? stackBuf : heapBuf;
     if (!buf) return kIOReturnNoMemory;
     if (args->structureInputDescriptor) {
-        if (args->structureInputDescriptor->prepare() != kIOReturnSuccess) { kern_os_free(buf); return kIOReturnVMError; }
+        if (args->structureInputDescriptor->prepare() != kIOReturnSuccess) { if (heapBuf) kern_os_free(heapBuf); return kIOReturnVMError; }
         args->structureInputDescriptor->readBytes(0, buf, size);
         args->structureInputDescriptor->complete();
     } else nvu_memcpy(buf, args->structureInput, size);
@@ -2903,7 +2952,7 @@ IOReturn NVRMUserClient::sEsc(OSObject *target, void *reference, IOExternalMetho
         nvu_memcpy(args->structureOutput, buf, size);
         args->structureOutputSize = size;
     }
-    kern_os_free(buf);
+    if (heapBuf) kern_os_free(heapBuf);
     return r;
 }
 IOReturn NVRMUserClient::esc(uint32_t cmd, void *data, uint32_t size)
@@ -2945,8 +2994,17 @@ IOReturn NVRMUserClient::esc(uint32_t cmd, void *data, uint32_t size)
         if (!accel) { OSDictionary *m = IOService::serviceMatching("NVAccel");
                       if (m) { accel = IOService::waitForMatchingService(m, 100ULL * 1000 * 1000); m->release(); } }
         if (!accel) return kIOReturnSuccess;
-        const OSSymbol *sym = OSSymbol::withCStringNoCopy(NVACCEL_SS_FN);
-        if (sym) { accel->callPlatformFunction(sym, false, ss, (void *)current_task(), (void *)(uintptr_t)cmd, NULL); sym->release(); }
+        static const OSSymbol *sSurfSym = nullptr;
+        const OSSymbol *sym = __atomic_load_n(&sSurfSym, __ATOMIC_ACQUIRE);
+        if (!sym) {
+            const OSSymbol *cand = OSSymbol::withCStringNoCopy(NVACCEL_SS_FN);
+            if (cand) {
+                const OSSymbol *expected = nullptr;
+                if (__atomic_compare_exchange_n(&sSurfSym, &expected, cand, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) sym = cand;
+                else { cand->release(); sym = expected; }
+            }
+        }
+        if (sym) accel->callPlatformFunction(sym, false, ss, (void *)current_task(), (void *)(uintptr_t)cmd, NULL);
         return kIOReturnSuccess;
     }
     default: {

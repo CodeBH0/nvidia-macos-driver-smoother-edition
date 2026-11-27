@@ -51,7 +51,9 @@ typedef struct {
     OSStatus (*copySerializableProperties)(VTVideoDecoderRef, CFAllocatorRef, CFDictionaryRef *);
     Boolean  (*canAcceptFormatDescription)(VTVideoDecoderRef, CMFormatDescriptionRef);
     OSStatus (*finishDelayedFrames)(VTVideoDecoderRef);
-    void *reserved[3];
+    OSStatus (*startTileSession)(VTVideoDecoderRef, VTVideoDecoderSession, CMVideoFormatDescriptionRef);
+    OSStatus (*decodeTile)(VTVideoDecoderRef, VTVideoDecoderFrame, CMSampleBufferRef, uint64_t, uint64_t, CVPixelBufferRef, uint64_t, VTDecodeFrameFlags, VTDecodeInfoFlags *);
+    void *reserved[1];
 } DecoderClass;
 #pragma pack(pop)
 typedef struct { CMBaseVTable base; const DecoderClass *decoderClass; } DecoderVTable;
@@ -66,8 +68,12 @@ typedef struct { CMBaseVTable base; const DecoderClass *decoderClass; } DecoderV
 static bool is_mpeg12(FourCharCode c) { return c == kCMVideoCodecType_MPEG2Video || c == kCMVideoCodecType_MPEG1Video; }
 enum { CODEC_VP9 = 0x76703039, CODEC_AV1 = 0x61763031 };   // 'vp09', 'av01' (kCMVideoCodecType_VP9 / _AV1)
 enum { CODEC_HEV1 = 0x68657631, CODEC_AVC3 = 0x61766333 };  // 'hev1', 'avc3': sample entries macOS has no decoder for
-static bool gDLog; static FILE *gDLogF;
-#define DLOG(...) do { if (gDLog) { FILE *lf_ = gDLogF ? gDLogF : stderr; fprintf(lf_, "nvdecvt: " __VA_ARGS__); fputc('\n', lf_); fflush(lf_); } } while (0)
+#include <os/log.h>
+// gDLogOS: the unified log (log show --predicate 'eventMessage BEGINSWITH "nvdecvt"'), the only log a sandboxed process
+// such as VTDecoderXPCService can write. On with the root-owned flag file /Library/GPUBundles/nvmtl/nvencvt-oslog.
+static bool gDLog, gDLogOS; static FILE *gDLogF;
+#define DLOG(...) do { if (gDLog) { if (gDLogOS) { char lb_[512]; snprintf(lb_, sizeof lb_, __VA_ARGS__); os_log(OS_LOG_DEFAULT, "nvdecvt: %{public}s", lb_); } \
+    else { FILE *lf_ = gDLogF ? gDLogF : stderr; fprintf(lf_, "nvdecvt: " __VA_ARGS__); fputc('\n', lf_); fflush(lf_); } } } while (0)
 
 typedef struct {
     pthread_mutex_t lock;
@@ -87,8 +93,8 @@ typedef struct {
     unsigned frames, errors;
     double tIn, tEngine, tPool, tCopy, tEmit, tOut, tLast;   // ms: inside decodeFrame, engine wait, pool, untile, emit; between calls
     uint8_t *tmp; size_t tmpCap;    // a non-contiguous sample, flattened
-    // asynchronous output (T8.09): pictures waiting for the output thread (copy, emit, release), in decode order
-    struct OutJob { VTVideoDecoderFrame frame; OSStatus res; VTDecodeInfoFlags fl; CVPixelBufferRef pb; int surf, rel; unsigned w, h, cx, cy, usCopy, usEmit; } q[4];
+    // asynchronous output (T8.09): pictures/tiles waiting for the output thread (copy, emit, release), in decode order
+    struct OutJob { VTVideoDecoderFrame frame; OSStatus res; VTDecodeInfoFlags fl; CVPixelBufferRef pb; int surf, rel; unsigned w, h, cx, cy, usCopy, usEmit; bool isTile; uint32_t dstX, dstY; } q[4];
     unsigned qh, qt; bool async, thrOn, stop; pthread_t thr; pthread_cond_t cv;
 } DState;
 typedef struct OutJob OutJob;
@@ -563,11 +569,50 @@ static OSStatus output_buffer(DState *s, unsigned w, unsigned h, CVPixelBufferRe
 // asynchronous decompression (kVTDecodeFrame_EnableAsynchronousDecompression: AVFoundation) get that from an output
 // thread while the engine decodes the next picture; synchronous ones (ffmpeg) inside decodeFrame. Every frame of an
 // asynchronous run goes through the queue (errors and dropped frames too), so they come out in decode order.
+typedef OSStatus (*VTTileSetReqsFn)(VTVideoDecoderSession, CFDictionaryRef, CFDictionaryRef);
+typedef OSStatus (*VTTileEmitFn)(VTVideoDecoderSession, VTVideoDecoderFrame, OSStatus, VTDecodeInfoFlags, CVImageBufferRef);
+static bool tile_syms_ready(VTTileSetReqsFn *setReqs, VTTileEmitFn *emitTile);
+
 static void out_copy(DState *s, OutJob *j)
 {
     if (!j->pb || j->surf < 0 || j->res) return;
     const double tc = nowms();
     CVPixelBufferRef pb = j->pb;
+    if (j->isTile) {
+        HevcDec *d = s->hevc;
+        const size_t canvasW = CVPixelBufferGetWidth(pb);
+        const size_t canvasH = CVPixelBufferGetHeight(pb);
+        const size_t bps = (size_t)d->bps;
+        const unsigned sx = d->chroma_format == 3 ? 0 : 1;
+        const unsigned sy = d->chroma_format == 1 ? 1 : 0;
+        if ((j->dstX & sx) || (j->dstY & sy) || j->dstX >= canvasW || j->dstY >= canvasH) {
+            j->res = kVTParameterErr;
+        } else {
+            unsigned copyW = j->w, copyH = j->h;
+            if ((size_t)j->dstX + copyW > canvasW) copyW = (unsigned)(canvasW - j->dstX);
+            if ((size_t)j->dstY + copyH > canvasH) copyH = (unsigned)(canvasH - j->dstY);
+            if (CVPixelBufferLockBaseAddress(pb, 0) == kCVReturnSuccess) {
+                uint8_t *yBase = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+                uint8_t *uvBase = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+                const size_t ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+                const size_t uvs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+                if (yBase && uvBase) {
+                    uint8_t *yDst = yBase + (size_t)j->dstY * ys + (size_t)j->dstX * bps;
+                    uint8_t *uvDst = uvBase + (size_t)(j->dstY >> sy) * uvs + (size_t)(j->dstX >> sx) * 2 * bps;
+                    hevcdec_read_nv12(d, j->surf, yDst, ys, uvDst, uvs, copyW, copyH, j->cx, j->cy);
+                } else {
+                    j->res = kVTVideoDecoderMalfunctionErr;
+                }
+                CVPixelBufferUnlockBaseAddress(pb, 0);
+            } else {
+                j->res = kVTVideoDecoderMalfunctionErr;
+            }
+        }
+        if (!j->res && j->dstX == 0 && j->dstY == 0 && s->colour && !getenv("NVDEC_NOCOLOUR"))
+            CVBufferSetAttachments(pb, s->colour, kCVAttachmentMode_ShouldPropagate);
+        j->usCopy = (unsigned)((nowms() - tc) * 1000);
+        return;
+    }
     CVPixelBufferLockBaseAddress(pb, 0);
     uint8_t *y = CVPixelBufferGetBaseAddressOfPlane(pb, 0), *uv = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
     const size_t ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0), uvs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
@@ -596,7 +641,13 @@ static void out_release(DState *s, const OutJob *j)   // lock held
 static void out_emit(DState *s, OutJob *j)
 {
     const double te = nowms();
-    VTDecoderSessionEmitDecodedFrame(s->session, j->frame, j->res, j->fl, j->pb);
+    if (j->isTile) {
+        VTTileEmitFn emitTile = NULL;
+        if (tile_syms_ready(NULL, &emitTile))
+            emitTile(s->session, j->frame, j->res, j->fl, j->res ? NULL : j->pb);
+    } else {
+        VTDecoderSessionEmitDecodedFrame(s->session, j->frame, j->res, j->fl, j->pb);
+    }
     if (j->pb) CVPixelBufferRelease(j->pb);
     j->pb = NULL; j->usEmit = (unsigned)((nowms() - te) * 1000);
 }
@@ -631,7 +682,8 @@ static void out_deliver(DState *s, OutJob *j)
     if (s->async) {
         if (!s->thrOn) { s->stop = false; s->thrOn = pthread_create(&s->thr, NULL, out_thread, s) == 0; }
         if (s->thrOn) {
-            while (s->qt - s->qh >= 2) pthread_cond_wait(&s->cv, &s->lock);   // at most two pictures waiting
+            const unsigned limit = j->isTile ? 3 : 2;
+            while (s->qt - s->qh >= limit) pthread_cond_wait(&s->cv, &s->lock);
             s->q[s->qt % 4] = *j; s->qt++;
             pthread_cond_broadcast(&s->cv);
             return;
@@ -913,6 +965,228 @@ static OSStatus d_finishDelayed(VTVideoDecoderRef o)
     return noErr;
 }
 
+// ---- HEVC tile decoder (VTTileDecompressionSession / HEIC still images) ----
+// VideoToolbox discovers tile decoding via DecoderClass version 3 (slots 7 & 8: startTileSession / decodeTile) on the
+// same VTVideoDecoder class. Each HEIC tile is an independent HEVC IDR picture decoded by NVDEC and untiled directly
+// into the caller's destination canvas CVPixelBuffer at (dstX, dstY) (pipelined through out_thread when async).
+// Kill switch: NVENCVT_NO_TILE=1 or /Library/GPUBundles/nvmtl/no-heic-tile.
+
+static bool tile_syms_ready(VTTileSetReqsFn *setReqs, VTTileEmitFn *emitTile)
+{
+    static VTTileSetReqsFn sSet = NULL;
+    static VTTileEmitFn sEmit = NULL;
+    static bool done = false;
+    if (!done) {
+        sSet = (VTTileSetReqsFn)dlsym(RTLD_DEFAULT, "VTTileDecoderSessionSetTileDecodeRequirements");
+        sEmit = (VTTileEmitFn)dlsym(RTLD_DEFAULT, "VTTileDecoderSessionEmitDecodedTile");
+        if (!sEmit) sEmit = (VTTileEmitFn)dlsym(RTLD_DEFAULT, "VTDecoderSessionEmitDecodedTile");
+        done = true;
+    }
+    if (setReqs) *setReqs = sSet;
+    if (emitTile) *emitTile = sEmit;
+    return sSet != NULL && sEmit != NULL;
+}
+
+static bool heic_tile_enabled(void)
+{
+    if (getenv("NVENCVT_NO_TILE")) return false;
+    if (nvencvt_flag("/Library/GPUBundles/nvmtl/no-heic-tile") == 0) return false;
+    return tile_syms_ready(NULL, NULL);
+}
+
+static void dict_add_sym_int(CFMutableDictionaryRef dict, const char *symName, int32_t val)
+{
+    CFStringRef *keyPtr = (CFStringRef *)dlsym(RTLD_DEFAULT, symName);
+    if (!keyPtr || !*keyPtr) return;
+    CFNumberRef num = CFNumberCreate(NULL, kCFNumberSInt32Type, &val);
+    if (num) { CFDictionarySetValue(dict, *keyPtr, num); CFRelease(num); }
+}
+
+static void dict_add_sym_bool(CFMutableDictionaryRef dict, const char *symName, Boolean val)
+{
+    CFStringRef *keyPtr = (CFStringRef *)dlsym(RTLD_DEFAULT, symName);
+    if (!keyPtr || !*keyPtr) return;
+    CFDictionarySetValue(dict, *keyPtr, val ? kCFBooleanTrue : kCFBooleanFalse);
+}
+
+static OSStatus d_startTileSession(VTVideoDecoderRef o, VTVideoDecoderSession session, CMVideoFormatDescriptionRef fmt)
+{
+    DState *s = dstate(o);
+    if (!s || s->codec != kCMVideoCodecType_HEVC || !NV_HEVC_HDR) return kVTVideoDecoderUnsupportedDataFormatErr;
+    VTTileSetReqsFn setReqs = NULL; VTTileEmitFn emitTile = NULL;
+    if (!tile_syms_ready(&setReqs, &emitTile)) return kVTVideoDecoderUnsupportedDataFormatErr;
+    pthread_mutex_lock(&s->lock);
+    s->session = session;
+    if (s->fmt) CFRelease(s->fmt);
+    s->fmt = (CMVideoFormatDescriptionRef)CFRetain(fmt);
+    size_t count = 0; int nalLen = 4;
+    OSStatus st = NV13(CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, 0, NULL, NULL, &count, &nalLen), kVTVideoDecoderUnsupportedDataFormatErr);
+    if (st || !count) { DLOG("startTileSession: no HEVC parameter sets (%d)", (int)st); pthread_mutex_unlock(&s->lock); return kVTVideoDecoderBadDataErr; }
+    s->nalLen = nalLen;
+    HevcParams *pp = calloc(1, sizeof *pp);
+    if (!pp) { pthread_mutex_unlock(&s->lock); return kVTVideoDecoderMalfunctionErr; }
+    unsigned W = 0, H = 0; int depth = 0, cdepth = 0, cf = -1, cw = 0, ch = 0; bool full = false;
+    for (size_t i = 0; i < count; i++) {
+        const uint8_t *ps; size_t n;
+        if (NV13(CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, i, &ps, &n, NULL, NULL), 1) || n < 2 || ((ps[0] >> 1) & 63) != HEVC_NAL_SPS) continue;
+        const int id = hevc_parse_sps(pp, ps, n); if (id < 0) continue;
+        const HevcSps *sp = &pp->sps[id];
+        if ((unsigned)sp->width > W) W = (unsigned)sp->width;
+        if ((unsigned)sp->height > H) H = (unsigned)sp->height;
+        if (cf < 0) {
+            depth = sp->bit_depth_luma; cdepth = sp->bit_depth_chroma; cf = sp->chroma_format_idc; full = sp->video_full_range_flag;
+            cw = sp->width - sp->conf_win_left - sp->conf_win_right; ch = sp->height - sp->conf_win_top - sp->conf_win_bottom;
+        }
+    }
+    free(pp);
+    CFTypeRef frExt = CMFormatDescriptionGetExtension(fmt, kCMFormatDescriptionExtension_FullRangeVideo);
+    if (frExt && CFGetTypeID(frExt) == CFBooleanGetTypeID()) full = CFBooleanGetValue((CFBooleanRef)frExt);
+    // Small single-tile HEIC thumbnails (e.g. App Store / web cards 450x256..1640x1024) open a whole session for
+    // 1 tile: NVDEC open/close (~15-20 ms of NVRM ioctls) + BAR1 CPU untile is slower than AVX2 VCPHEVC (~1-3 ms)
+    // and stalls scrolling. Keep NVDEC for standard multi-tile HEIC grids (512x512 / 1024x1024) and large >= 2 MP
+    // single tiles. NVDEC_TILE_ALL=1 forces NVDEC for every tile >= 64x64.
+    const bool bigOrGrid = (W == 512 && H == 512) || (W == 1024 && H == 1024)
+                        || ((uint64_t)W * (uint64_t)H >= 2000000ull)
+                        || getenv("NVDEC_TILE_ALL") != NULL;
+    const bool ok = bigOrGrid && cf >= 0 && (cf == 1 || cf == 3) && (depth == 8 || depth == 10) && cdepth == depth && W >= 64 && H >= 64 && W <= 8192 && H <= 8192;
+    DLOG("startTileSession: HEVC tile %dx%d (coded %ux%u), %d-bit, chroma %d, %s range%s", cw, ch, W, H, depth, cf, full ? "full" : "video",
+         ok ? "" : (!bigOrGrid ? " - small single-tile, routing to SW" : " - NOT SUPPORTED"));
+    if (!ok) { pthread_mutex_unlock(&s->lock); return kVTVideoDecoderUnsupportedDataFormatErr; }
+    s->w = cw; s->h = ch;
+    if (!(s->hevc = calloc(1, sizeof *s->hevc)) || rm_open(&s->rm) || rm_va_init(&s->rm) || hevcdec_open(s->hevc, &s->rm, W, H, depth, cf)) {
+        DLOG("startTileSession: NVDEC session failed"); free(s->hevc); s->hevc = NULL; pthread_mutex_unlock(&s->lock); return kVTVideoDecoderMalfunctionErr;
+    }
+    s->opened = true;
+    for (size_t i = 0; i < count; i++) {
+        const uint8_t *ps; size_t n;
+        if (!NV13(CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, i, &ps, &n, NULL, NULL), 1) && n) hevcdec_nal(s->hevc, ps, n);
+    }
+    const OSType pfFull = cf == 3 ? (depth == 8 ? kCVPixelFormatType_444YpCbCr8BiPlanarFullRange : kCVPixelFormatType_444YpCbCr10BiPlanarFullRange)
+                                  : (depth == 8 ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr10BiPlanarFullRange);
+    const OSType pfVid  = cf == 3 ? (depth == 8 ? kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange)
+                                  : (depth == 8 ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange);
+    s->pf = full ? pfFull : pfVid;
+
+    CFMutableArrayRef pfs = CFArrayCreateMutable(NULL, 2, &kCFTypeArrayCallBacks);
+    OSType order[2] = { full ? pfFull : pfVid, full ? pfVid : pfFull };
+    for (int i = 0; i < 2; i++) {
+        CFNumberRef n = CFNumberCreate(NULL, kCFNumberSInt32Type, &order[i]);
+        if (n) { CFArrayAppendValue(pfs, n); CFRelease(n); }
+    }
+    CFDictionaryRef ios = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFMutableDictionaryRef pbAttrs = CFDictionaryCreateMutable(NULL, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(pbAttrs, kCVPixelBufferPixelFormatTypeKey, pfs);
+    CFDictionarySetValue(pbAttrs, kCVPixelBufferIOSurfacePropertiesKey, ios);
+
+    CFMutableDictionaryRef reqs = CFDictionaryCreateMutable(NULL, 10, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    dict_add_sym_int(reqs, "kVTTileDecoderRequirement_MinimumTileWidth", 64);
+    dict_add_sym_int(reqs, "kVTTileDecoderRequirement_MinimumTileHeight", 64);
+    dict_add_sym_int(reqs, "kVTTileDecoderRequirement_MaximumTileWidth", 8192);
+    dict_add_sym_int(reqs, "kVTTileDecoderRequirement_MaximumTileHeight", 8192);
+    dict_add_sym_int(reqs, "kVTTileDecoderRequirement_TileWidthPixelAlignment", cf == 1 ? 2 : 1);
+    dict_add_sym_int(reqs, "kVTTileDecoderRequirement_TileHeightPixelAlignment", cf == 1 ? 2 : 1);
+    dict_add_sym_int(reqs, "kVTTileDecoderRequirement_TileByteAlignment", depth > 8 ? 2 : 1);
+    dict_add_sym_int(reqs, "kVTTileDecoderRequirement_MaximumCanvasWidth", 32768);
+    dict_add_sym_int(reqs, "kVTTileDecoderRequirement_MaximumCanvasHeight", 32768);
+    dict_add_sym_int(reqs, "kVTTileDecoderRequirement_MaximumCanvasRowBytes", 131072);
+    dict_add_sym_bool(reqs, "kVTTileDecoderRequirement_DecoderCanClipEdges", false);
+
+    st = setReqs(session, pbAttrs, reqs);
+    CFRelease(pfs); CFRelease(ios); CFRelease(pbAttrs); CFRelease(reqs);
+
+    if (s->colour) CFRelease(s->colour);
+    CFMutableDictionaryRef col = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    const CFStringRef ck[] = { kCMFormatDescriptionExtension_ColorPrimaries, kCMFormatDescriptionExtension_TransferFunction, kCMFormatDescriptionExtension_YCbCrMatrix,
+                               NV13_DO(kCMFormatDescriptionExtension_MasteringDisplayColorVolume, kCMFormatDescriptionExtension_ContentLightLevelInfo) };
+    for (int i = 0; i < (int)(sizeof ck / sizeof ck[0]); i++) { CFTypeRef x = CMFormatDescriptionGetExtension(fmt, ck[i]); if (x) CFDictionarySetValue(col, ck[i], x); }
+    s->colour = col;
+    DLOG("startTileSession: SetTileDecodeRequirements -> %d", (int)st);
+    pthread_mutex_unlock(&s->lock);
+    return st;
+}
+
+static bool tile_pf_matches(OSType pf, int bps, int cf)
+{
+    if (cf == 1 && bps == 1) return pf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange || pf == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    if (cf == 1 && bps == 2) return pf == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange || pf == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+    if (cf == 3 && bps == 1) return pf == kCVPixelFormatType_444YpCbCr8BiPlanarFullRange || pf == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange;
+    if (cf == 3 && bps == 2) return pf == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange || pf == kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange;
+    return false;
+}
+
+static OSStatus d_decodeTile(VTVideoDecoderRef o, VTVideoDecoderFrame tileFrame, CMSampleBufferRef sb,
+                             uint64_t a4, uint64_t a5, CVPixelBufferRef dstCanvas, uint64_t dstXY,
+                             VTDecodeFrameFlags flags, VTDecodeInfoFlags *infoOut)
+{
+    (void)a4; (void)a5;
+    DState *s = dstate(o);
+    if (infoOut) *infoOut = 0;
+    VTTileEmitFn emitTile = NULL;
+    if (!s || !tile_syms_ready(NULL, &emitTile)) return kVTVideoDecoderMalfunctionErr;
+    const double tA = nowms();
+    pthread_mutex_lock(&s->lock);
+    s->async = (flags & kVTDecodeFrame_EnableAsynchronousDecompression) && s->opened && !getenv("NVDEC_SYNC") && !getenv("NVDEC_TILE_SYNC") && out_async_ok(s);
+    if (s->async && infoOut) *infoOut |= kVTDecodeInfo_Asynchronous;
+    if (s->tLast > 0) s->tOut += tA - s->tLast;
+    OSStatus res = noErr;
+    const uint32_t dstX = (uint32_t)(dstXY & 0xffffffffu);
+    const uint32_t dstY = (uint32_t)(dstXY >> 32);
+    CMBlockBufferRef bb = sb ? CMSampleBufferGetDataBuffer(sb) : NULL;
+    size_t len = bb ? CMBlockBufferGetDataLength(bb) : 0, avail = 0; char *p = NULL;
+    if (!len || !s->opened || !s->hevc || !dstCanvas) res = kVTVideoDecoderBadDataErr;
+    else if (!tile_pf_matches(CVPixelBufferGetPixelFormatType(dstCanvas), s->hevc->bps, s->hevc->chroma_format)) res = kVTVideoDecoderUnsupportedDataFormatErr;
+    else if (CMBlockBufferGetDataPointer(bb, 0, &avail, NULL, &p) || avail < len) {
+        if (s->tmpCap < len) { free(s->tmp); s->tmp = malloc(len); s->tmpCap = s->tmp ? len : 0; }
+        if (!s->tmp || CMBlockBufferCopyDataBytes(bb, 0, len, s->tmp)) res = kVTVideoDecoderBadDataErr; else p = (char *)s->tmp;
+    }
+    if (!res && sb) {
+        CMVideoFormatDescriptionRef sfmt = CMSampleBufferGetFormatDescription(sb);
+        if (sfmt && (!s->fmt || !CFEqual(sfmt, s->fmt))) {
+            size_t cnt = 0; int nl = s->nalLen;
+            if (!NV13(CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(sfmt, 0, NULL, NULL, &cnt, &nl), 1) && cnt) {
+                s->nalLen = nl;
+                for (size_t i = 0; i < cnt; i++) {
+                    const uint8_t *ps; size_t n;
+                    if (!NV13(CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(sfmt, i, &ps, &n, NULL, NULL), 1) && n) hevcdec_nal(s->hevc, ps, n);
+                }
+            }
+            if (s->fmt) CFRelease(s->fmt);
+            s->fmt = (CMVideoFormatDescriptionRef)CFRetain(sfmt);
+        }
+    }
+    int r = 0;
+    if (!res) {
+        HevcDec *d = s->hevc;
+        size_t pos = 0; const uint8_t *nal; size_t n;
+        while (r >= 0 && hevc_next_lenpfx((const uint8_t *)p, len, s->nalLen, &pos, &nal, &n)) { int q = hevcdec_nal(d, nal, n); if (q) r = q; }
+        if (r >= 0) { int q = hevcdec_flush(d); if (q) r = q; }
+        if (r < 0) res = kVTVideoDecoderBadDataErr;
+    }
+    OutJob j = { .frame = tileFrame, .surf = -1, .rel = -1, .isTile = true, .dstX = dstX, .dstY = dstY };
+    if (!res && r == 1) {
+        HevcDec *d = s->hevc;
+        s->tEngine += d->engine_ms;
+        j.surf = d->cur_surf; j.rel = d->cur_surf;
+        j.w = (unsigned)d->cur_w; j.h = (unsigned)d->cur_h;
+        j.cx = (unsigned)d->cur_crop[0]; j.cy = (unsigned)d->cur_crop[2];
+        j.pb = CVPixelBufferRetain(dstCanvas);
+        s->frames++;
+    } else if (!res) {
+        res = kVTVideoDecoderBadDataErr;
+    }
+    if (res) s->errors++;
+    if (gDLog && (s->frames <= 4 || res))
+        DLOG("decodeTile %p: %zu B at (%u,%u) into %zux%zu (pf=0x%x, async=%d) -> %d, r=%d, %.2f ms",
+             tileFrame, len, dstX, dstY, dstCanvas ? CVPixelBufferGetWidth(dstCanvas) : 0, dstCanvas ? CVPixelBufferGetHeight(dstCanvas) : 0,
+             dstCanvas ? (unsigned)CVPixelBufferGetPixelFormatType(dstCanvas) : 0, (int)s->async, (int)res, r, s->hevc ? s->hevc->engine_ms : 0.0);
+    j.res = res;
+    j.fl = s->async ? kVTDecodeInfo_Asynchronous : 0;
+    out_deliver(s, &j);
+    s->tLast = nowms(); s->tIn += s->tLast - tA;
+    pthread_mutex_unlock(&s->lock);
+    return res;
+}
+
 // CMBaseClass is packed to 4 bytes (CoreMedia's layout), so its function pointers sit at offsets 12 + 8n. Held 4 bytes
 // into an 8-byte-aligned wrapper they fall on 8-byte boundaries, which lets the linker bind them with chained fixups;
 // the class itself is unchanged.
@@ -925,6 +1199,12 @@ static const struct { uint32_t pad; DecoderClass c; } __attribute__((aligned(8))
                                    .copySerializableProperties = d_copySerializable, .canAcceptFormatDescription = d_canAccept,
                                    .finishDelayedFrames = d_finishDelayed } };
 static const DecoderVTable gDVT = { .base = { NULL, &gDBaseHeld.c }, .decoderClass = &gDecHeld.c };
+static const struct { uint32_t pad; DecoderClass c; } __attribute__((aligned(8))) gDecHeldTile = { 0, { .version = 3, .startSession = d_startSession, .decodeFrame = d_decodeFrame,
+                                   .copySupportedPropertyDictionary = d_copySupported, .setProperties = d_setProperties,
+                                   .copySerializableProperties = d_copySerializable, .canAcceptFormatDescription = d_canAccept,
+                                   .finishDelayedFrames = d_finishDelayed,
+                                   .startTileSession = d_startTileSession, .decodeTile = d_decodeTile } };
+static const DecoderVTable gDVT_Tile = { .base = { NULL, &gDBaseHeld.c }, .decoderClass = &gDecHeldTile.c };
 
 __attribute__((visibility("default"))) OSStatus NVDecVT_CreateInstance(FourCharCode codec, CFAllocatorRef al, VTVideoDecoderRef *out)
 {
@@ -933,7 +1213,8 @@ __attribute__((visibility("default"))) OSStatus NVDecVT_CreateInstance(FourCharC
     if (!NV_HEVC_HDR && codec == kCMVideoCodecType_HEVC) return kVTCouldNotFindVideoDecoderErr;   // a system before macOS 10.13 has no HEVC
     if (codec != kCMVideoCodecType_H264 && codec != kCMVideoCodecType_HEVC && codec != CODEC_VP9 && codec != CODEC_AV1 && !is_mpeg12(codec) && codec != kCMVideoCodecType_MPEG4Video) return kVTCouldNotFindVideoDecoderErr;
     CMBaseObjectRef obj = NULL;
-    OSStatus st = CMDerivedObjectCreate(al, &gDVT.base, VTVideoDecoderGetClassID(), &obj);
+    const CMBaseVTable *vt = (codec == kCMVideoCodecType_HEVC && heic_tile_enabled()) ? &gDVT_Tile.base : &gDVT.base;
+    OSStatus st = CMDerivedObjectCreate(al, vt, VTVideoDecoderGetClassID(), &obj);
     if (st) return st;
     DState *s = calloc(1, sizeof *s);
     pthread_mutex_init(&s->lock, NULL); pthread_cond_init(&s->cv, NULL);
@@ -969,6 +1250,7 @@ static NvU32 nvdec_class(void)
 OSStatus NVDecVT_Register(int rating)
 {
     gDLog = getenv("NVENCVT_LOG") != NULL;
+    if (!gDLog && nvencvt_flag("/Library/GPUBundles/nvmtl/nvencvt-oslog") == 0) gDLog = gDLogOS = true;
     if (!gDLog && nvencvt_flag("/tmp/nvencvt.log") == 0) { char p[64]; snprintf(p, sizeof p, "/tmp/nvencvt-%d.log", (int)getpid()); if ((gDLogF = nvencvt_out(p, "a"))) gDLog = true; }
     if (getenv("NVENCVT_NO_DEC")) return kVTCouldNotFindVideoDecoderErr;
     extern int gNvencvtGpu;   // vt/nvencvt.c: 1 Ada, 2 TU117 (GTX 1650: NVDEC 0xc4b0 has no AV1), 3 GA10x (RTX 30)
