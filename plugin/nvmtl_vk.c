@@ -4098,7 +4098,7 @@ static int nvmtl_wit_ready(void)
     return st > 0;
 }
 static uint32_t nvmtl_wit_read(uint32_t s) { return ((volatile uint32_t *)g_wit.map)[s % NVMTL_WIT_SLOTS]; }
-// The per-dispatch witness: after every compute dispatch (and every render pass end) a 4-byte fill of a host-visible
+// The per-dispatch witness: after every compute dispatch a 4-byte fill of a host-visible
 // ring word with (the command buffer's begin ordinal << 16 | the dispatch ordinal), ordered after the dispatch, so a
 // device loss can say which dispatch of the dying command buffer completed last - the faulting one is the next.
 // A barrier and a fill per dispatch: a diagnostic. NVMTL_DISPATCH_WITNESS=1/0 overrides the build's default.
@@ -4178,7 +4178,7 @@ static uint32_t nvmtl_dwit_last(const nvk_cmdbuf *c)
     const volatile uint32_t *w = (const volatile uint32_t *)g_dwit.map; uint32_t best = 0;
     for (uint32_t i = 0; i < NVMTL_DWIT_N; i++) {
         const uint32_t v = w[i];
-        if ((v >> 16) != (c->begin_id & 0xFFFFu) || (v & 0x8000u)) continue;   // another command buffer, or a render-pass end mark
+        if ((v >> 16) != (c->begin_id & 0xFFFFu) || (v & 0x8000u)) continue;   // another command buffer, or outside the tracked dispatch range
         const uint32_t o = v & 0x7FFFu;
         if (o > best && o <= c->fx.total) best = o;
     }
@@ -8422,7 +8422,6 @@ int nvmtl_pt_armed(void)
 void nvmtl_vk_cmd_end_render(nvk_cmdbuf *c) {
     if (c->hz_dyn) { pvkCmdEndRendering(c->cb); c->hz_dyn = 0; } else pvkCmdEndRenderPass(c->cb);
     nvmtl_order_barrier(c);
-    nvmtl_dwit_mark(c, 0x8000u | (c->fx.total & 0x7FFFu));   // a render pass end: marked, not counted as a dispatch
     c->in_rp = 0; nvmtl_hz_pass_exit(c);
     if (c->pt_open && c->pt_pool) { pvkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, (VkQueryPool)c->pt_pool, 2 * c->pt_n + 1); c->pt_n++; c->pt_open = 0; g_pt_left--; }
     (void)nvmtl_counter_flush(c); }
