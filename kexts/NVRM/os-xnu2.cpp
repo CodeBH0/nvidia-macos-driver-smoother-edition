@@ -21,7 +21,7 @@
 #include <IOKit/IOSubMemoryDescriptor.h>
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <sys/proc.h>
-#include <sys/kauth.h>
+#include <sys/sysctl.h>
 #include <libkern/crypto/sha1.h>
 
 // The firmware moved out of /Users/Shared, which every user can write: the kernel reads these images and
@@ -1844,17 +1844,41 @@ struct nv_xnu_ureg { nv_xnu_alloc a; nv_xnu_upin *pin; void *import_priv; };
 static const NvU32 kNvUpinMagic = 0x55504e31u;
 static volatile SInt64 nv_upin_live = 0, nv_upin_pages = 0, nv_upin_total = 0;
 static const NvU64 kNvUpinMaxPages = 1ULL << 20;
+static int gNvUpinRo = 1;
+static volatile SInt32 gNvUpinRoHits = 0;
+SYSCTL_INT(_debug, OID_AUTO, nvrm_upin_ro, CTLFLAG_RW | CTLFLAG_LOCKED, &gNvUpinRo, 0,
+           "1 = retry read-only (kIODirectionOut) when rw user-page pin fails on RO mappings");
+SYSCTL_INT(_debug, OID_AUTO, nvrm_upin_ro_hits, CTLFLAG_RD | CTLFLAG_LOCKED, (int *)&gNvUpinRoHits, 0,
+           "count of user-page pins succeeded via read-only fallback");
+void nv_xnu_upin_sysctls_register(void)
+{
+    sysctl_register_oid(&sysctl__debug_nvrm_upin_ro);
+    sysctl_register_oid(&sysctl__debug_nvrm_upin_ro_hits);
+}
 
 NV_STATUS NV_API_CALL os_lock_user_pages(void *address, NvU64 page_count, void **page_array, NvU32 flags)
 {
     if (!address || !page_count || !page_array || ((uintptr_t)address & PAGE_MASK)) return NV_ERR_INVALID_ARGUMENT;
     if (page_count > kNvUpinMaxPages) return NV_ERR_INVALID_LIMIT;
     const bool write = (flags & 1u) != 0;
+    bool ro_fallback = false;
     IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange((mach_vm_address_t)(uintptr_t)address,
                                                                   (mach_vm_size_t)(page_count * PAGE_SIZE),
                                                                   write ? kIODirectionInOut : kIODirectionOut, current_task());
     if (!md) return NV_ERR_NO_MEMORY;
-    const IOReturn pr = md->prepare();
+    IOReturn pr = md->prepare();
+    if (pr != kIOReturnSuccess && write && gNvUpinRo) {
+        md->release();
+        md = IOMemoryDescriptor::withAddressRange((mach_vm_address_t)(uintptr_t)address,
+                                                  (mach_vm_size_t)(page_count * PAGE_SIZE),
+                                                  kIODirectionOut, current_task());
+        if (!md) return NV_ERR_NO_MEMORY;
+        pr = md->prepare();
+        if (pr == kIOReturnSuccess) {
+            ro_fallback = true;
+            OSIncrementAtomic(&gNvUpinRoHits);
+        }
+    }
     if (pr != kIOReturnSuccess) {
         md->release();
         kprintf("NVRM-xnu: os_lock_user_pages(%p, %llu pages) prepare -> 0x%x\n", address, page_count, pr);
@@ -1868,7 +1892,7 @@ NV_STATUS NV_API_CALL os_lock_user_pages(void *address, NvU64 page_count, void *
     const SInt64 k = OSIncrementAtomic64(&nv_upin_total);
     if (k < 4 || ((k + 1) & 0x3FF) == 0)
         kprintf("NVRM-xnu: user pages PINNED #%lld: %llu pages at %p (%s) | live pins %lld, %lld pages\n",
-                (long long)k + 1, page_count, address, write ? "rw" : "ro", (long long)nv_upin_live, (long long)nv_upin_pages);
+                (long long)k + 1, page_count, address, ro_fallback ? "ro-fb" : (write ? "rw" : "ro"), (long long)nv_upin_live, (long long)nv_upin_pages);
     return NV_OK;
 }
 

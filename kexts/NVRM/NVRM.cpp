@@ -34,6 +34,7 @@ extern "C" {
 #include <sys/proc.h>
 #include <sys/kauth.h>
 #include <sys/sysctl.h>
+extern "C" void nv_xnu_upin_sysctls_register(void);
 #include <libkern/version.h>
 
 // The 2.x driver is built for macOS 15 (Darwin 24) and macOS 26 (Darwin 25) only; on any other kernel NVRM
@@ -747,6 +748,7 @@ bool NVRM::startGPU(IOService *provider)
             sysctl_register_oid(&sysctl__debug_nvrm_evt_posts); sysctl_register_oid(&sysctl__debug_nvrm_evt_waits);
             sysctl_register_oid(&sysctl__debug_nvrm_evt_wakes);
             sysctl_register_oid(&sysctl__debug_nvrm_pm_waited);
+            nv_xnu_upin_sysctls_register();
         }
     }
     UInt8 bus = fPCI->getBusNumber(), dev = fPCI->getDeviceNumber(), fn = fPCI->getFunctionNumber();
