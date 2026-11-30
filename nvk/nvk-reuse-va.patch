@@ -1,0 +1,71 @@
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c
+@@ -130,6 +130,9 @@
+    }
+    va->hMemoryVirt = hMemoryVirt;
+    va->base.addr = params.offset;
++   /* Record the actual RM PTE kind (for generic pte_kind==0, RM assigns 0x6 on Turing+/Ada). */
++   if (params.format != 0)
++      va->base.pte_kind = (uint8_t)params.format;
+ 
+    *va_out = &va->base;
+ 
+--- a/src/nouveau/vulkan/nvk_image.c
++++ b/src/nouveau/vulkan/nvk_image.c
+@@ -1786,6 +1786,34 @@
+    nvk_image_finish(dev, &image, NULL);
+ }
+ 
++static bool
++nvk_reuse_va_on(void)
++{
++   static int env_off = -1;
++   if (env_off < 0) {
++      const char *e = nvmtl_cfg_getenv("NVK_NO_REUSE_VA");
++      env_off = (e && e[0] && e[0] != '0') ? 1 : 0;
++   }
++   if (env_off)
++      return false;
++#ifdef __APPLE__
++   const char *name = getprogname();
++   if (name && !strcmp(name, "WindowServer")) {
++      static int64_t next_poll;
++      static uint32_t disabled;
++      const int64_t now = os_time_get_nano();
++      const int64_t next = p_atomic_read_relaxed(&next_poll);
++      if (now >= next && p_atomic_cmpxchg(&next_poll, next, now + 250000000) == next) {
++         uint32_t off = (access("/private/var/run/nvk-no-reuse-va", F_OK) == 0 ||
++                         access("/private/var/run/nvmtl-ws-safe", F_OK) == 0) ? 1u : 0u;
++         p_atomic_set(&disabled, off);
++      }
++      return p_atomic_read_relaxed(&disabled) == 0;
++   }
++#endif
++   return true;
++}
++
+ static VkResult
+ nvk_image_plane_bind(struct nvk_device *dev,
+                      struct nvk_image *image,
+@@ -1807,6 +1835,21 @@
+           mem->mem->va->pte_kind == plane->nil.compressed_pte_kind) {
+          image->is_compressed = true;
+          plane->addr = mem->mem->va->addr + offset_B;
++      } else if (nvk_reuse_va_on() &&
++                 !(image->vk.create_flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
++                                             VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)) &&
++                 mem->mem->va != NULL &&
++                 mem->mem->va->pte_kind == plane->nil.pte_kind &&
++                 plane->plane_align_B > 0 &&
++                 ((mem->mem->va->addr + offset_B) & (plane->plane_align_B - 1)) == 0 &&
++                 offset_B + plane->nil.size_B <= mem->mem->va->size_B &&
++                 offset_B + plane->nil.size_B <= mem->mem->size_B) {
++         /* Reuse the backing VkDeviceMemory's VA directly when RM assigned the
++          * identical generic PTE kind (0x6 on Turing+/Ada): avoids per-image
++          * nvRmApiAlloc + nvRmApiMapMemoryDma + nvRmApiFree kernel ioctls for
++          * pooled optimal textures.
++          */
++         plane->addr = mem->mem->va->addr + offset_B;
+       } else {
+          VkResult result = nvk_image_plane_alloc_va(dev, image, plane);
+          if (result != VK_SUCCESS)

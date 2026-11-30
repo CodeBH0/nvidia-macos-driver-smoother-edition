@@ -108,6 +108,8 @@ static _Atomic uint64_t g_hzr[HZ_NCTX][HZR_N];
 typedef struct {
     VkCommandBuffer cb;
     int all, in_pass, nodep, arm_disp, arm_any, full_scan, pend_all, decl_over;
+    uint8_t non_gfx_w;  // any write since last barrier was non-ROP (compute/blit/storage/buffer)
+    uint16_t non_gfx_src; // bitmask of (1u << e.src) for non-ROP writes since last barrier
     int debt;        // a barrier the old code emitted was skipped since the last full barrier
     int all_why;     // HZW_*: why "all" was last set
     int enc_restarts;   // restarts of the current encoder's pass (a storm turns into a render pass)
@@ -132,20 +134,34 @@ static _Atomic uint32_t g_hz_region = 1;   // region ids, unique across command 
 static inline uint32_t hz_new_region(void) { uint32_t r = atomic_fetch_add_explicit(&g_hz_region, 1, memory_order_relaxed) + 1; return r ? r : 1; }
 #define HZ_TOMB ((VkCommandBuffer)(uintptr_t)1)
 
-static int g_hz_m = -1;
+static _Atomic int g_hz_m = -1;
+static int g_hz_env_set;
+static _Atomic int g_hz_ever_on;
 int nvmtl_hz_mode(void)
 {
-    int m = g_hz_m;
+    int m = atomic_load_explicit(&g_hz_m, memory_order_relaxed);
     if (m < 0) {
         const char *e = getenv("NVMTL_HAZARD");
+        g_hz_env_set = e != NULL;
         int v = !e ? 0 : !strcmp(e, "1") ? 1 : !strcmp(e, "census") ? 2 : 0;
         nvlog("vk: hazard tracking %s (NVMTL_HAZARD=%s)", v == 1 ? "ON - encoders barrier only on a read/write overlap" :
               v == 2 ? "CENSUS - the model counts what it would skip; every barrier is still emitted" : "off", e ? e : "unset");
-        m = g_hz_m = v;
+        if (v > 0) atomic_store_explicit(&g_hz_ever_on, 1, memory_order_relaxed);
+        atomic_store_explicit(&g_hz_m, v, memory_order_relaxed);
+        m = v;
     }
     return m;
 }
-static inline int hzm(void) { const int m = g_hz_m; return m >= 0 ? m : nvmtl_hz_mode(); }
+static inline int hzm(void) { const int m = atomic_load_explicit(&g_hz_m, memory_order_relaxed); return m >= 0 ? m : nvmtl_hz_mode(); }
+static void nvmtl_hz_set_hot(int on)
+{
+    (void)nvmtl_hz_mode();
+    if (g_hz_env_set) return;
+    const int v = on ? 1 : 0;
+    if (v) atomic_store_explicit(&g_hz_ever_on, 1, memory_order_relaxed);
+    const int prev = atomic_exchange_explicit(&g_hz_m, v, memory_order_relaxed);
+    if (v != prev) nvlog("opt: hazard tracking (NVMTL_HAZARD) hot-toggled %s", v ? "ON" : "OFF");
+}
 int nvmtl_hz_heaps_all(void)
 {
     static int f = -1;
@@ -163,11 +179,11 @@ static int nvmtl_hz_dyn_ready(void)
 {
     static int r = -1;
     if (r < 0) {
-        if (g_hz_dynr && g_dev && hzm() == 1) {
+        if (g_hz_dynr && g_dev) {
             pvkCmdBeginRendering = (PFN_vkCmdBeginRendering)pvkGetDeviceProcAddr(g_dev, "vkCmdBeginRendering");
             pvkCmdEndRendering = (PFN_vkCmdEndRendering)pvkGetDeviceProcAddr(g_dev, "vkCmdEndRendering");
         }
-        r = hzm() == 1 ? pvkCmdBeginRendering && pvkCmdEndRendering : g_hz_dynr;   // census: what real mode would find
+        r = (g_hz_dynr && pvkCmdBeginRendering && pvkCmdEndRendering) ? 1 : 0;
         nvlog("vk: hazard passes %s", r ? "begin with vkCmdBeginRendering when eligible (no render-pass dependencies)"
                                           : "keep their render passes - dynamicRendering is unavailable");
     }
@@ -216,14 +232,14 @@ static void hz_index_clear(hz_state *s)
 static void hz_init(hz_state *s, VkCommandBuffer cb)
 {
     s->region = hz_new_region();
-    s->cb = cb; s->all = 1; s->all_why = HZW_NEWCB; s->debt = 0; s->enc_restarts = 0; s->in_pass = s->nodep = s->arm_disp = s->arm_any = 0; s->full_scan = 1; s->pend_all = s->decl_over = 0;
+    s->cb = cb; s->all = 1; s->all_why = HZW_NEWCB; s->non_gfx_w = 1; s->non_gfx_src = 0; s->debt = 0; s->enc_restarts = 0; s->in_pass = s->nodep = s->arm_disp = s->arm_any = 0; s->full_scan = 1; s->pend_all = s->decl_over = 0;
     s->n = s->k = s->nw_k = s->nw_n = s->npend = s->ndecl = s->decl_done = 0;
     s->c2c_k = s->nw_c2c = s->hits_from = 0;
     hz_index_clear(s);
 }
 static void hz_reset(hz_state *s)
 {
-    s->n = s->k = s->nw_k = s->nw_n = 0; s->all = 0; s->debt = 0; s->decl_done = 0; s->region = hz_new_region(); s->full_scan = 1; s->arm_disp = s->arm_any = 0;
+    s->n = s->k = s->nw_k = s->nw_n = 0; s->all = 0; s->non_gfx_w = 0; s->non_gfx_src = 0; s->debt = 0; s->decl_done = 0; s->region = hz_new_region(); s->full_scan = 1; s->arm_disp = s->arm_any = 0;
     s->c2c_k = s->nw_c2c = s->hits_from = 0;
     hz_index_clear(s);
 }
@@ -317,10 +333,16 @@ static int hz_hits(hz_state *s, const hz_ent *a, uint32_t upto, uint32_t *who)
 // entries are chained once, when the next encoder first checks, not on every draw that adds one.
 static void hz_append(hz_state *s, const hz_ent *a)
 {
-    if (s->n == HZ_CAP) { s->all = 1; s->all_why = HZW_OVERFLOW; return; }
+    if (s->n == HZ_CAP) { s->all = 1; s->all_why = HZW_OVERFLOW; s->non_gfx_w = 1; return; }
     const uint32_t i = s->n++;
     s->e[i] = *a;
-    if (a->w) s->nw_n++;
+    if (a->w) {
+        s->nw_n++;
+        if (a->src != HZS_ATT) {
+            s->non_gfx_w = 1;
+            if (a->src < 16) s->non_gfx_src |= (uint16_t)(1u << a->src);
+        }
+    }
     if (a->mem) { const uint32_t rh = hz_rch(a); s->rc[rh] = i + 1; s->grc[rh] = s->rcgen; }
 }
 static void hz_index_to(hz_state *s, uint32_t upto)
@@ -517,17 +539,76 @@ void nvmtl_hz_use_heap(nvk_cmdbuf *c, int tracked, void *mem, size_t size, int l
 }
 
 // A full barrier: real mode emits it; census only records that the model would have.
-static void hz_barrier(nvk_cmdbuf *c, hz_state *s)
+static void hz_gbar_emit(nvk_cmdbuf *c, hz_state *s, int for_gfx)
 {
-    if (hzm() == 1) nvmtl_vk_cmd_barrier(c);   // nvmtl_hz_full_barrier resets the model
-    else hz_reset(s);
+    const int aggr = atomic_load_explicit(&g_opt_gbar_aggr, memory_order_relaxed);
+    if (!for_gfx) {
+        atomic_fetch_add_explicit(&g_gbar_why[1], 1, memory_order_relaxed);
+        nvmtl_vk_cmd_barrier_gpu(c, 1);
+        return;
+    }
+    if (s && s->all) {
+        const int idx = s->all_why == HZW_NEWCB ? 2 : s->all_why == HZW_UNTRACKED ? 3 : 4;
+        atomic_fetch_add_explicit(&g_gbar_why[idx], 1, memory_order_relaxed);
+        if (aggr && s->all_why == HZW_NEWCB) {
+            atomic_fetch_add_explicit(&g_gbar_skip_newcb, 1, memory_order_relaxed);
+            hz_reset(s);
+            return;
+        }
+        nvmtl_vk_cmd_barrier_gpu(c, 0);
+        return;
+    }
+    if (s && s->non_gfx_w) {
+        atomic_fetch_add_explicit(&g_gbar_why[5], 1, memory_order_relaxed);
+        atomic_fetch_or_explicit(&g_gbar_ngw_mask, (uint32_t)s->non_gfx_src, memory_order_relaxed);
+        if (aggr && (s->non_gfx_src & ~(uint16_t)(1u << HZS_BUF)) == 0) {
+            nvmtl_vk_cmd_barrier_gfx(c);
+            return;
+        }
+        nvmtl_vk_cmd_barrier_gpu(c, 0);
+        return;
+    }
+    atomic_fetch_add_explicit(&g_gbar_why[0], 1, memory_order_relaxed);
+    nvmtl_vk_cmd_barrier_gfx(c);
 }
-// Untracked work, or the end of the command buffer, with skipped barriers outstanding: pay one.
-static void hz_pay(VkCommandBuffer cb, hz_state *s)
+static void hz_barrier(nvk_cmdbuf *c, hz_state *s, int for_gfx)
 {
     if (hzm() == 1) {
-        VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_WRITE_BIT, nvmtl_dst_reads() | VK_ACCESS_MEMORY_WRITE_BIT };
-        pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+        if (atomic_load_explicit(&g_opt_gbar, memory_order_relaxed)) hz_gbar_emit(c, s, for_gfx);
+        else nvmtl_vk_cmd_barrier(c);   // nvmtl_hz_full_barrier resets the model
+    } else hz_reset(s);
+}
+void nvmtl_hz_restart_barrier(nvk_cmdbuf *c, int force_full)
+{
+    if (!force_full && atomic_load_explicit(&g_opt_gbar, memory_order_relaxed) && hzm() == 1 && c && c->cb) {
+        hz_state *s = hz_get(c->cb, 0);
+        hz_gbar_emit(c, s, 1);
+        return;
+    }
+    nvmtl_vk_cmd_barrier(c);
+}
+// Untracked work, or the end of the command buffer, with skipped barriers outstanding: pay one.
+static void hz_pay(VkCommandBuffer cb, hz_state *s, int is_end)
+{
+    if (hzm() == 1) {
+        if (is_end &&
+            atomic_load_explicit(&g_opt_gbar, memory_order_relaxed) &&
+            atomic_load_explicit(&g_opt_gbar_aggr, memory_order_relaxed) &&
+            s && !s->all && (!s->non_gfx_w || (s->non_gfx_src & ~(uint16_t)(1u << HZS_BUF)) == 0)) {
+            VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
+                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_INPUT_ATTACHMENT_READ_BIT |
+                VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT };
+            pvkCmdPipelineBarrier(cb,
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                0, 1, &mb, 0, NULL, 0, NULL);
+        } else {
+            VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_WRITE_BIT, nvmtl_dst_reads() | VK_ACCESS_MEMORY_WRITE_BIT };
+            pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+        }
     }
     hz_reset(s);
 }
@@ -552,7 +633,7 @@ static void hz_work_impl(VkCommandBuffer cb, int dispatch)
     if (s->arm_any) { s->arm_any = 0; return; }
     if (dispatch && s->arm_disp) { s->arm_disp = 0; return; }
     s->arm_disp = 0;
-    if (s->n || s->debt) { HZC(HZC_UNTRACKED); hz_pay(cb, s); }
+    if (s->n || s->debt) { HZC(HZC_UNTRACKED); hz_pay(cb, s, 0); }
     s->all = 1; s->all_why = HZW_UNTRACKED;
 }
 static void nvmtl_hz_work(VkCommandBuffer cb, int dispatch)
@@ -562,10 +643,10 @@ static void nvmtl_hz_end(VkCommandBuffer cb)
     if (hzm() <= 0) return;
     hz_state *s = hz_take(cb);
     if (!s) return;
-    if ((s->n || s->debt) && !s->in_pass) { HZC(HZC_END); hz_pay(cb, s); }
+    if ((s->n || s->debt) && !s->in_pass) { HZC(HZC_END); hz_pay(cb, s, 1); }
     hz_free(s);
 }
-static void nvmtl_hz_forget(VkCommandBuffer cb) { if (hzm() > 0) hz_free(hz_take(cb)); }
+static void nvmtl_hz_forget(VkCommandBuffer cb) { if (atomic_load_explicit(&g_hz_ever_on, memory_order_relaxed)) { hz_state *s = hz_take(cb); if (s) hz_free(s); } }
 
 // Draws are not wrapped: Vulkan records a draw only inside a pass, where the wrapper returned at once (an old render
 // pass orders itself; a pass begun without a barrier checks its draws in nvmtl_hz_draw). That was ~2700 calls a frame.
@@ -620,7 +701,7 @@ static int hz_pass_decide_impl(nvk_cmdbuf *c, hz_state *s, const nvk_pass *ps, c
     HZC(HZC_PASS);
     if (!elig) { HZC(HZC_PASS_RP); s->npend = 0; return 0; }
     hz_collect_pass(c, s, ps, p, ncol, cf);
-    if (hz_conflict(s, 1)) { HZC(HZC_PASS_BAR); hz_barrier(c, s); hz_collect_pass(c, s, ps, p, ncol, cf); }
+    if (hz_conflict(s, 1)) { HZC(HZC_PASS_BAR); hz_barrier(c, s, 1); hz_collect_pass(c, s, ps, p, ncol, cf); }
     else HZC(HZC_PASS_FREE);
     return 1;
 }
@@ -630,9 +711,9 @@ static void hz_pass_enter_impl(hz_state *s, int nodep)
     hz_commit(s); s->in_pass = 1; s->nodep = 1; s->debt = 1;   // the render pass's two dependencies were skipped
 }
 static int hz_pass_decide(nvk_cmdbuf *c, hz_state *s, const nvk_pass *ps, const nvk_pipeline *p, uint32_t ncol, const uint32_t *cf, int elig)
-{ const uint64_t t0 = hzt_now(); const int r = hz_pass_decide_impl(c, s, ps, p, ncol, cf, elig); hzt_add(HZT_PASS, t0); return r; }
+{ if (!hzt_sample_n(&c->hz_sn, HZT_EVERY)) return hz_pass_decide_impl(c, s, ps, p, ncol, cf, elig); const uint64_t t0 = hzt_now(); const int r = hz_pass_decide_impl(c, s, ps, p, ncol, cf, elig); hzt_add_scaled(HZT_PASS, t0, HZT_EVERY); return r; }
 static void hz_pass_enter(nvk_cmdbuf *c, hz_state *s, int nodep)
-{ const uint64_t t0 = hzt_now(); hz_pass_enter_impl(s, nodep); c->hz_draw_due = s->all; hzt_add(HZT_PASS, t0); }
+{ if (!hzt_sample_n(&c->hz_sn, HZT_EVERY)) { hz_pass_enter_impl(s, nodep); c->hz_draw_due = s->all; return; } const uint64_t t0 = hzt_now(); hz_pass_enter_impl(s, nodep); c->hz_draw_due = s->all; hzt_add_scaled(HZT_PASS, t0, HZT_EVERY); }
 static void nvmtl_hz_pass_exit(nvk_cmdbuf *c)
 {
     if (hzm() <= 0 || !c->cb) return;
@@ -650,7 +731,8 @@ static void nvmtl_hz_begin_rendering(nvk_cmdbuf *c, const nvk_pass *ps, const nv
         col[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
         if (!cf[i]) continue;   // no view: the slot is unused, as VK_ATTACHMENT_UNUSED was in the render pass
         col[i].imageView = (VkImageView)ps->colview[i]; col[i].imageLayout = cl;
-        col[i].loadOp = (ps->load & NVMTL_LOAD_COLOUR(i)) ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
+        col[i].loadOp = (ps->load & NVMTL_DISCARD_COLOUR(i)) ? VK_ATTACHMENT_LOAD_OP_DONT_CARE
+            : (ps->load & NVMTL_LOAD_COLOUR(i)) ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
         col[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         nvmtl_clear_colour(&col[i].clearValue.color, cf[i], ps->clear[i]);
     }
@@ -661,13 +743,15 @@ static void nvmtl_hz_begin_rendering(nvk_cmdbuf *c, const nvk_pass *ps, const nv
         const int has_s = df == VK_FORMAT_D16_UNORM_S8_UINT || df == VK_FORMAT_D24_UNORM_S8_UINT || df == VK_FORMAT_D32_SFLOAT_S8_UINT || df == VK_FORMAT_S8_UINT;
         const VkImageLayout dl = nvmtl_image_access_layout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
         dep.imageView = (VkImageView)ps->dsview; dep.imageLayout = dl; dep.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        dep.loadOp = (ps->load & NVMTL_LOAD_DEPTH) ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
+        dep.loadOp = (ps->load & NVMTL_DISCARD_DEPTH) ? VK_ATTACHMENT_LOAD_OP_DONT_CARE
+            : (ps->load & NVMTL_LOAD_DEPTH) ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
         dep.clearValue.depthStencil.depth = ps->clear_depth; dep.clearValue.depthStencil.stencil = ps->clear_stencil;
         if (df != VK_FORMAT_S8_UINT) ri.pDepthAttachment = &dep;
         if (has_s) {
             // a pipeline without stencil leaves it as it was (the render pass did not store it; loading is the superset)
             sten = dep;
-            sten.loadOp = p->has_stencil && !(ps->load & NVMTL_LOAD_STENCIL) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+            sten.loadOp = (ps->load & NVMTL_DISCARD_STENCIL) ? VK_ATTACHMENT_LOAD_OP_DONT_CARE
+                : p->has_stencil && !(ps->load & NVMTL_LOAD_STENCIL) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
             ri.pStencilAttachment = &sten;
         }
     }
@@ -737,7 +821,7 @@ static int hz_dispatch_impl(nvk_cmdbuf *c, int first)
     const int v = hz_conflict(s, 2);
     if (first) { HZC(HZC_DISP_FIRST); if (!v) { HZC(HZC_DISP_FREE); s->debt = 1; } }
     else if (v) HZC(HZC_DISP_BAR);
-    if (v) { hz_barrier(c, s); s->npend = 0; s->pend_all = 0; hz_collect_slots(c, s, 1u, 1); s->full_scan = 0; hz_collect_decls(s); }
+    if (v) { hz_barrier(c, s, 0); s->npend = 0; s->pend_all = 0; hz_collect_slots(c, s, 1u, 1); s->full_scan = 0; hz_collect_decls(s); }
     else if (!first && nvmtl_hz_dispatch_decides()) {
         // NVMTL_HAZARD_DISPATCH: the caller left the compute-to-compute barrier to the model
         if (hz_conflict_intra(s)) { HZC(HZC_DISP_C2C); if (m == 1) nvmtl_vk_cmd_barrier_c2c(c); hz_c2c_done(s); }
@@ -843,7 +927,13 @@ static void hz_blit_go_impl(nvk_cmdbuf *c)
     hz_state *s = t_hz.blit_cb == c->cb ? hz_get(c->cb, 0) : NULL;
     if (!s) return;
     HZC(HZC_BLIT);
-    if (hz_conflict_upto(s, 3, s->n)) { HZC(HZC_BLIT_BAR); if (hzm() == 1) nvmtl_vk_cmd_barrier(c); else hz_reset(s); }
+    if (hz_conflict_upto(s, 3, s->n)) {
+        HZC(HZC_BLIT_BAR);
+        if (hzm() == 1) {
+            if (atomic_load_explicit(&g_opt_gbar, memory_order_relaxed)) nvmtl_vk_cmd_barrier_gpu(c, 1);
+            else nvmtl_vk_cmd_barrier(c);
+        } else hz_reset(s);
+    }
     else HZC(HZC_BLIT_FREE);
     t_hz.blit_pre = hzm() == 1;
 }

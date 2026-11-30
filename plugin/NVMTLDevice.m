@@ -1102,12 +1102,14 @@ static int nvmtl_shared_vram_wants(NSUInteger len) {
     b->_storage = (MTLStorageMode)((opt >> MTLResourceStorageModeShift) & 0xF);
     b->_ropt = opt & ((MTLResourceOptions)0xF | ((MTLResourceOptions)0x3 << MTLResourceHazardTrackingModeShift));
     int swc = b->_storage == MTLStorageModeShared && nvmtl_shared_vram_wants(len);
-    int hv = ((b->_storage == MTLStorageModeShared) && !swc) || (b->_storage == MTLStorageModeManaged && nvmtl_managed_sysmem());
+    const int mm = nvmtl_opt_managed_mode();
+    int hv = ((b->_storage == MTLStorageModeShared) && !swc) || (b->_storage == MTLStorageModeManaged && (nvmtl_managed_sysmem() || mm > 0));
     if (b->_storage == MTLStorageModeManaged && hv) {
         static _Atomic int said;
-        if (!atomic_exchange(&said, 1)) nvlog("buffers: first Managed buffer (%lu bytes) placed in system memory by NVMTL_MANAGED_SYSMEM=1", (unsigned long)len);
+        if (!atomic_exchange(&said, 1)) nvlog("buffers: first Managed buffer (%lu bytes) placed direct (mode=%d)", (unsigned long)len, mm);
     }
-    if (nvmtl_vk_buffer_create(len, (hv && b->_storage == MTLStorageModeShared) ? 2 : hv, &b->_b)) {
+    const int hv_arg = (hv && b->_storage == MTLStorageModeShared) ? 2 : (hv && b->_storage == MTLStorageModeManaged && mm == 2) ? 3 : hv;
+    if (nvmtl_vk_buffer_create(len, hv_arg, &b->_b)) {
         if (hv) { nvmtl_alloc_failed("newBufferWithLength"); nvlog("newBufferWithLength: FAILED"); return nil; }
         nvlog("newBufferWithLength:%lu private: VRAM refused - placing it in system memory", (unsigned long)len);
         if (nvmtl_vk_buffer_create(len, 1, &b->_b)) { nvmtl_alloc_failed("newBufferWithLength"); nvlog("newBufferWithLength: FAILED"); return nil; }
@@ -1445,8 +1447,15 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
         if (wantStex) { static _Atomic unsigned long msw; const unsigned long k = atomic_fetch_add(&msw, 1) + 1;
             if (!(k & (k - 1))) nvlog("newTextureWithDescriptor: %lu multisample texture(s) asked for ShaderWrite - created like Apple (M1/D300 create them); no storage view", k); }
         if (nvmtl_vk_image_create_ms_full((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, (uint32_t)d.sampleCount, (uint32_t)d.textureType, (uint32_t)d.arrayLength, &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED (multisample)"); return nil; }
-    } else
-    if (nvmtl_vk_image_create_typed((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8, (uint32_t)d.mipmapLevelCount, wantStex, (uint32_t)d.textureType, nvmtl_vk_layers_for_desc((uint32_t)d.textureType, (uint32_t)d.arrayLength, (uint32_t)d.depth), &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED"); return nil; }
+    } else {
+        const bool private_target = d.storageMode == MTLStorageModePrivate && (d.usage & MTLTextureUsageRenderTarget);
+        const uint32_t type = (uint32_t)d.textureType;
+        const uint32_t layers = nvmtl_vk_layers_for_desc(type, (uint32_t)d.arrayLength, (uint32_t)d.depth);
+        const int result = (private_target ? nvmtl_vk_image_create_private_target : nvmtl_vk_image_create_typed)(
+            (uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8, (uint32_t)d.mipmapLevelCount, wantStex,
+            type, layers, &t->_i);
+        if (result) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED"); return nil; }
+    }
     nvmtl_alloc_ok();
     t->_q = nvmtl_device_queue();
     t->_stex = t->_i.storage == 1;
@@ -1482,11 +1491,14 @@ static uint32_t nvmtl_vram_gen(IOSurfaceRef surf, NSUInteger plane)
     if (v) CFRelease(v);
     return t.magic == NVMTL_VRAM_MAGIC ? t.gen : 0;
 }
+static void nvmtl_ic_note_tag(IOSurfaceRef surf, NSUInteger plane, uint32_t seed, int is_current);
+static id nvmtl_surface_sync_for_sid(uint32_t sid, uint32_t plane);
 static void nvmtl_vram_tag_write(IOSurfaceRef surf, NSUInteger plane, uint32_t seed, uint32_t gen)
 {
     nvmtl_vram_tag t = { NVMTL_VRAM_MAGIC, seed, gen };
     CFDataRef dd = CFDataCreate(NULL, (const UInt8 *)&t, sizeof t); CFStringRef k = nvmtl_vram_tag_key(plane);
     IOSurfaceSetValue(surf, k, dd); CFRelease(k); CFRelease(dd);
+    nvmtl_ic_note_tag(surf, plane, seed, 1);
 }
 static uint32_t nvmtl_vram_tag_bump(IOSurfaceRef surf, NSUInteger plane, uint32_t seed)
 {
@@ -1497,6 +1509,7 @@ static void nvmtl_vram_tag_set(IOSurfaceRef surf, NSUInteger plane, uint32_t see
     nvmtl_vram_tag t = { NVMTL_VRAM_MAGIC, seed, nvmtl_vram_gen(surf, plane) };
     CFDataRef d = CFDataCreate(NULL, (const UInt8 *)&t, sizeof t); CFStringRef k = nvmtl_vram_tag_key(plane);
     IOSurfaceSetValue(surf, k, d); CFRelease(k); CFRelease(d);
+    nvmtl_ic_note_tag(surf, plane, seed, 1);
 }
 typedef struct { uint32_t magic, done; uint64_t stamp_ns, seq; int32_t pid; uint32_t pad; } nvmtl_busy_tag;
 #define NVMTL_BUSY_MAGIC 0x4255535au
@@ -1573,6 +1586,7 @@ static void nvmtl_busy_wait(IOSurfaceRef surf, NSUInteger plane)
 #include "nvmtl_import_cache.h"
 #include <os/lock.h>
 _Static_assert(sizeof(nvk_buffer) <= NVMTL_IC_PAYLOAD, "an import cache slot must hold a whole nvk_buffer");
+_Static_assert(sizeof(nvk_image) <= NVMTL_IC_IMG_PAYLOAD, "an import cache alias must hold a whole nvk_image");
 static nvmtl_ic g_ic;
 static os_unfair_lock g_ic_lock = OS_UNFAIR_LOCK_INIT;
 static uint64_t nvmtl_ic_env_u64(const char *name, uint64_t def)
@@ -1580,18 +1594,47 @@ static uint64_t nvmtl_ic_env_u64(const char *name, uint64_t def)
     const char *e = getenv(name); if (!e || !*e) return def;
     char *end; const unsigned long long v = strtoull(e, &end, 10); return end == e ? def : v;
 }
+static void nvmtl_ic_expire_all_idle(void);
 static int nvmtl_ic_on(void)
 {
-    static int on = -1;
-    if (on < 0) { const char *e = getenv("NVMTL_SURF_IMPORT_CACHE"); on = e && e[0] == '1';
-                  nvlog("family VRAM import cache %s (NVMTL_SURF_IMPORT_CACHE=%s)", on ? "on" : "off", e ?: "unset"); }
-    return on;
+    static int env_on = -1;
+    if (env_on < 0) {
+        const char *e = getenv("NVMTL_SURF_IMPORT_CACHE");
+        env_on = (e && e[0] == '1') ? 1 : 0;
+        nvlog("family VRAM import cache %s (NVMTL_SURF_IMPORT_CACHE=%s)", env_on ? "on" : "off", e ?: "unset");
+    }
+    if (env_on) return 1;
+    static _Atomic uint64_t next_check;
+    static _Atomic int hot_on;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t due = atomic_load_explicit(&next_check, memory_order_relaxed);
+    if (now >= due && atomic_compare_exchange_strong(&next_check, &due, now + 250000000ull)) {
+        const int on = nvmtl_ws_opt_on("ic");
+        const int prev = atomic_exchange_explicit(&hot_on, on, memory_order_relaxed);
+        if (on != prev) {
+            nvlog("opt: family VRAM import cache %s", on ? "ON" : "OFF");
+            if (!on) nvmtl_ic_expire_all_idle();
+        }
+    }
+    return atomic_load_explicit(&hot_on, memory_order_relaxed);
 }
-static uint64_t nvmtl_ic_idle_ns(void) { static uint64_t v; static dispatch_once_t o; dispatch_once(&o, ^{ v = nvmtl_ic_env_u64("NVMTL_SURF_IMPORT_CACHE_IDLE_MS", 750) * 1000000ull; }); return v; }
+static uint64_t nvmtl_ic_idle_ns(void) {
+    static uint64_t v; static dispatch_once_t o;
+    dispatch_once(&o, ^{
+        const char *pn = getprogname();
+        const uint64_t def_ms = (pn && strcmp(pn, "WindowServer") == 0) ? 8000 : 750;
+        v = nvmtl_ic_env_u64("NVMTL_SURF_IMPORT_CACHE_IDLE_MS", def_ms) * 1000000ull;
+    });
+    return v;
+}
 static uint64_t nvmtl_ic_max_bytes(void)
 {
     static uint64_t v; static dispatch_once_t o;
-    dispatch_once(&o, ^{ v = nvmtl_ic_env_u64("NVMTL_SURF_IMPORT_CACHE_MAX_MB", nvmtl_vk_vram_bytes() >= (8ull << 30) ? 64 : 16) << 20; });
+    dispatch_once(&o, ^{
+        /* 8 GB GPUs report ~7.9 GiB usable VRAM after GSP reserve (< 8ull << 30), which previously dropped this to 16 MB
+           and bypassed the cache for every 3200x2000x4 (25.6 MB) screen/window surface! */
+        v = nvmtl_ic_env_u64("NVMTL_SURF_IMPORT_CACHE_MAX_MB", nvmtl_vk_vram_bytes() >= (4ull << 30) ? 128 : 32) << 20;
+    });
     return v;
 }
 static size_t nvmtl_ic_budget_bytes(void)
@@ -1599,94 +1642,147 @@ static size_t nvmtl_ic_budget_bytes(void)
     static size_t v; static dispatch_once_t o;
     dispatch_once(&o, ^{
         const char *pn = getprogname();
-        const uint64_t def_mb = (pn && strcmp(pn, "WindowServer") == 0) ? 256 : 128;
+        const uint64_t def_mb = (pn && strcmp(pn, "WindowServer") == 0) ? 1024 : 128;
         v = (size_t)(nvmtl_ic_env_u64("NVMTL_SURF_IMPORT_CACHE_BUDGET_MB", def_mb) << 20);
     });
     return v;
 }
-// The cookie an import stores in its surface; a surface id that is reused after the surface is freed carries none.
-static CFStringRef nvmtl_ic_key(void)
-{
-    static CFStringRef k; static dispatch_once_t o;
-    dispatch_once(&o, ^{ k = CFStringCreateWithFormat(NULL, NULL, CFSTR("NVMTLImport.%d"), (int)getpid()); });
-    return k;
-}
-static uint64_t nvmtl_ic_cookie_read(IOSurfaceRef surf)
-{
-    uint64_t c = 0; CFTypeRef v = IOSurfaceCopyValue(surf, nvmtl_ic_key());
-    if (v && CFGetTypeID(v) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)v, kCFNumberSInt64Type, &c);
-    if (v) CFRelease(v);
-    return c;
-}
-static void nvmtl_ic_destroy_all(unsigned char (*gone)[NVMTL_IC_PAYLOAD], int n)
+static void nvmtl_ic_destroy_all(nvmtl_ic_gone *gone, int n)
 {
     if (n <= 0) return;
     static dispatch_queue_t q; static dispatch_once_t once;
     dispatch_once(&once, ^{
         q = dispatch_queue_create("nvmtl.ic-destroy", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
     });
-    nvk_buffer *batch = (nvk_buffer *)malloc((size_t)n * sizeof *batch);
+    typedef struct { nvk_buffer b; void *surf; void *monitor; int alias_n; nvk_image alias[NVMTL_IC_MAX_ALIAS]; } ic_drop;
+    ic_drop *batch = (ic_drop *)malloc((size_t)n * sizeof *batch);
     if (!batch) {
-        for (int i = 0; i < n; i++) { nvk_buffer b; memcpy(&b, gone[i], sizeof b); nvmtl_vk_buffer_destroy(&b); }
+        for (int i = 0; i < n; i++) {
+            for (int k = 0; k < gone[i].alias_n && k < NVMTL_IC_MAX_ALIAS; k++) {
+                nvk_image im; memcpy(&im, gone[i].alias_img[k], sizeof im);
+                if (im.img) nvmtl_vk_image_destroy(&im);
+            }
+            nvk_buffer b; memcpy(&b, gone[i].payload, sizeof b);
+            nvmtl_vk_buffer_destroy(&b);
+            if (gone[i].surf) CFRelease((CFTypeRef)gone[i].surf);
+            if (gone[i].monitor) (void)CFBridgingRelease(gone[i].monitor);
+        }
         return;
     }
-    for (int i = 0; i < n; i++) memcpy(&batch[i], gone[i], sizeof batch[i]);
+    for (int i = 0; i < n; i++) {
+        memcpy(&batch[i].b, gone[i].payload, sizeof batch[i].b);
+        batch[i].surf = gone[i].surf;
+        batch[i].monitor = gone[i].monitor;
+        batch[i].alias_n = gone[i].alias_n;
+        for (int k = 0; k < gone[i].alias_n && k < NVMTL_IC_MAX_ALIAS; k++)
+            memcpy(&batch[i].alias[k], gone[i].alias_img[k], sizeof batch[i].alias[k]);
+    }
     dispatch_async(q, ^{
-        for (int i = 0; i < n; i++) nvmtl_vk_buffer_destroy(&batch[i]);
+        for (int i = 0; i < n; i++) {
+            for (int k = 0; k < batch[i].alias_n && k < NVMTL_IC_MAX_ALIAS; k++)
+                if (batch[i].alias[k].img) nvmtl_vk_image_destroy(&batch[i].alias[k]);
+            nvmtl_vk_buffer_destroy(&batch[i].b);
+            if (batch[i].surf) CFRelease((CFTypeRef)batch[i].surf);
+            if (batch[i].monitor) (void)CFBridgingRelease(batch[i].monitor);
+        }
         free(batch);
     });
 }
-static _Atomic uint64_t g_ic_next_expire;
-static void nvmtl_ic_expire_now(void)
+static void nvmtl_ic_note_tag(IOSurfaceRef surf, NSUInteger plane, uint32_t seed, int is_current)
 {
-    unsigned char gone[NVMTL_IC_SLOTS][NVMTL_IC_PAYLOAD];
+    if (!surf || plane != 0) return;
+    const uint32_t sid = IOSurfaceGetID(surf);
+    if (!sid) return;
     os_unfair_lock_lock(&g_ic_lock);
-    const int n = nvmtl_ic_expire(&g_ic, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), nvmtl_ic_idle_ns(), 0, gone, NVMTL_IC_SLOTS);
+    nvmtl_ic_set_tag(&g_ic, sid, seed, is_current);
     os_unfair_lock_unlock(&g_ic_lock);
-    nvmtl_ic_destroy_all(gone, n);
 }
-// The plane-0 family VRAM of `surf` as a buffer: the shared import when the cache is on and has one, else a new import.
-// Release with nvmtl_ic_put. 0 = ok.
-static int nvmtl_ic_get(IOSurfaceRef surf, size_t need, nvk_buffer *out)
+static _Atomic uint64_t g_ic_next_expire;
+static __attribute__((noinline)) void nvmtl_ic_expire_now(void)
 {
+    nvmtl_ic_gone gone[16];
+    for (;;) {
+        os_unfair_lock_lock(&g_ic_lock);
+        const int n = nvmtl_ic_expire(&g_ic, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), nvmtl_ic_idle_ns(), 0, gone, 16);
+        os_unfair_lock_unlock(&g_ic_lock);
+        if (n <= 0) break;
+        nvmtl_ic_destroy_all(gone, n);
+        if (n < 16) break;
+    }
+}
+static __attribute__((noinline)) void nvmtl_ic_expire_all_idle(void)
+{
+    nvmtl_ic_gone gone[16];
+    for (;;) {
+        os_unfair_lock_lock(&g_ic_lock);
+        const int n = nvmtl_ic_expire(&g_ic, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), 0, 1, gone, 16);
+        os_unfair_lock_unlock(&g_ic_lock);
+        if (n <= 0) break;
+        nvmtl_ic_destroy_all(gone, n);
+        if (n < 16) break;
+    }
+}
+// The plane-0 family VRAM of `surf` as a buffer (+ optional parked alias nvk_image, cached vram_tag seed, cached monitor).
+// Holding CFRetain(surf) on cached entries guarantees the kernel never reuses `sid` while cached (0 IOSurfaceCopyValue IPC!).
+// Release with nvmtl_ic_put_ex / nvmtl_ic_put. 0 = ok.
+_Atomic uint64_t gProbeIcHit2, gProbeIcMiss2, gProbeImportNs;
+static __attribute__((noinline)) int nvmtl_ic_insert_miss(IOSurfaceRef surf, uint32_t sid, size_t need, size_t alloc_size,
+                                                          const nvk_buffer *out, __strong id *mon_out)
+{
+    nvmtl_ic_gone evicted = {0}, budget_gone[8]; uintptr_t evicted_id = 0; int nb = 0, inserted = 0;
+    id mon = nvmtl_surface_sync_for_sid(sid, 0);
+    CFRetain(surf);
+    os_unfair_lock_lock(&g_ic_lock);
+    inserted = nvmtl_ic_insert(&g_ic, sid, need, alloc_size, (void *)surf, (uintptr_t)out->buf, out, sizeof *out, &evicted, &evicted_id);
+    if (inserted && mon) nvmtl_ic_set_monitor(&g_ic, (uintptr_t)out->buf, (__bridge_retained void *)mon);
+    nb = nvmtl_ic_evict_budget(&g_ic, nvmtl_ic_budget_bytes(), budget_gone, 8);
+    os_unfair_lock_unlock(&g_ic_lock);
+    if (!inserted) CFRelease(surf);
+    if (mon_out && mon) *mon_out = mon;
+    if (evicted_id) nvmtl_ic_destroy_all(&evicted, 1);
+    if (nb) nvmtl_ic_destroy_all(budget_gone, nb);
+    return inserted;
+}
+static __attribute__((noinline)) int nvmtl_ic_get_ex(IOSurfaceRef surf, size_t need, uint32_t w, uint32_t h, uint32_t vkf, int a8, int stex, size_t row,
+                           uint32_t seed, nvk_buffer *out, nvk_image *img_out, int *got_img, int *tag_ok, __strong id *mon_out)
+{
+    *got_img = 0; *tag_ok = 0; if (mon_out) *mon_out = nil;
     const uint32_t sid = IOSurfaceGetID(surf);
     if (!nvmtl_ic_on() || need > nvmtl_ic_max_bytes()) return nvmtl_vk_surface_vram(sid, 0, need, out);
-    const uint64_t have = nvmtl_ic_cookie_read(surf);
-    if (have) {
-        os_unfair_lock_lock(&g_ic_lock);
-        const int hit = nvmtl_ic_acquire(&g_ic, sid, need, have, out, sizeof *out);
-        os_unfair_lock_unlock(&g_ic_lock);
-        if (hit) return 0;
-    }
+    const size_t alloc_size = IOSurfaceGetAllocSize(surf);
+    void *mon_raw = NULL;
+    os_unfair_lock_lock(&g_ic_lock);
+    const int hit = nvmtl_ic_acquire_ex(&g_ic, sid, need, alloc_size, w, h, vkf, a8, stex, row,
+                                        out, sizeof *out, img_out, sizeof *img_out, got_img, seed, tag_ok, &mon_raw);
+    if (hit && mon_out && mon_raw) *mon_out = (__bridge id)mon_raw;
+    os_unfair_lock_unlock(&g_ic_lock);
+    if (hit) { atomic_fetch_add(&gProbeIcHit2, 1); return 0; }
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     uint64_t next_exp = atomic_load_explicit(&g_ic_next_expire, memory_order_relaxed);
     if (now >= next_exp && atomic_compare_exchange_strong(&g_ic_next_expire, &next_exp, now + 250000000ull))
         nvmtl_ic_expire_now();
-    if (nvmtl_vk_surface_vram(sid, 0, need, out)) return -1;
-    static _Atomic uint64_t next = 1;
-    /* Reuse any existing per-process cookie on `surf` so wrapping the same surface with a different size (or when full)
-       never overwrites the cookie and poisons live cache entries for that surface. */
-    const uint64_t cookie = have ? have : (((uint64_t)getpid() << 32) | (atomic_fetch_add(&next, 1) & 0xffffffffu));
-    unsigned char evicted[NVMTL_IC_PAYLOAD], budget_gone[16][NVMTL_IC_PAYLOAD]; uintptr_t evicted_id = 0; int nb = 0, inserted = 0;
-    os_unfair_lock_lock(&g_ic_lock);
-    inserted = nvmtl_ic_insert(&g_ic, sid, need, cookie, (uintptr_t)out->buf, out, sizeof *out, evicted, &evicted_id);
-    nb = nvmtl_ic_evict_budget(&g_ic, nvmtl_ic_budget_bytes(), budget_gone, 16);
-    os_unfair_lock_unlock(&g_ic_lock);
-    if (!have && inserted) {
-        CFNumberRef cn = CFNumberCreate(NULL, kCFNumberSInt64Type, &cookie); IOSurfaceSetValue(surf, nvmtl_ic_key(), cn); CFRelease(cn);
-    }
-    if (evicted_id) nvmtl_ic_destroy_all(&evicted, 1);
-    if (nb) nvmtl_ic_destroy_all(budget_gone, nb);
+    { const uint64_t _t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+      if (nvmtl_vk_surface_vram(sid, 0, need, out)) return -1;
+      atomic_fetch_add(&gProbeIcMiss2, 1);
+      { const uint64_t _d = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - _t0;
+        atomic_fetch_add(&gProbeImportNs, _d);
+        if (_d > 2000000ull) { extern void nvmtl_probe_slow(const char *, uint64_t); nvmtl_probe_slow("import", _d); } } }
+    (void)nvmtl_ic_insert_miss(surf, sid, need, alloc_size, out, mon_out);
     return 0;
 }
-// A wrapper lets go of its buffer: 1 = the cache owns it now, 0 = it was never cached (destroy it).
-static int nvmtl_ic_put(nvk_buffer *b)
+// A wrapper lets go of its buffer (+ optional alias image): 1 = the cache owns the buffer now, 0 = destroy the buffer.
+// Always disposes `img` (parked into the slot, or destroyed BEFORE any stale buffer destruction).
+static int nvmtl_ic_put_ex(nvk_buffer *b, uint32_t w, uint32_t h, uint32_t vkf, int a8, int stex, size_t row, nvk_image *img)
 {
-    unsigned char gone[NVMTL_IC_PAYLOAD];
+    nvmtl_ic_gone gone = {0};
+    int parked = 0;
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     os_unfair_lock_lock(&g_ic_lock);
-    const int r = nvmtl_ic_release(&g_ic, (uintptr_t)b->buf, now, gone);
+    const int r = nvmtl_ic_release_ex(&g_ic, (uintptr_t)b->buf, now, w, h, vkf, a8, stex, row,
+                                      img, img ? sizeof *img : 0, &parked, &gone);
     os_unfair_lock_unlock(&g_ic_lock);
+    if (parked && img) memset(img, 0, sizeof *img);
+    else if (img && img->img) nvmtl_vk_image_destroy(img);
     if (r == 2) nvmtl_ic_destroy_all(&gone, 1);
     if (r) memset(b, 0, sizeof *b);
     uint64_t next_exp = atomic_load_explicit(&g_ic_next_expire, memory_order_relaxed);
@@ -1694,19 +1790,41 @@ static int nvmtl_ic_put(nvk_buffer *b)
         nvmtl_ic_expire_now();
     return r != 0;
 }
-static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInteger plane, uint32_t w, uint32_t h,
-                                      uint32_t vkf, uint32_t bpp, int a8, int stex)
+static int nvmtl_ic_put(nvk_buffer *b)
 {
+    return nvmtl_ic_put_ex(b, 0, 0, 0, 0, 0, 0, NULL);
+}
+extern _Atomic uint64_t gProbeImports, gProbeIcHits;
+static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInteger plane, uint32_t w, uint32_t h,
+                                      uint32_t vkf, uint32_t bpp, int a8, int stex, bool render_target)
+{
+    atomic_fetch_add(&gProbeImports, 1);
     if (surf && plane == 0 && IOSurfaceGetPlaneCount(surf) <= 1 && nvmtl_vk_surface_share_on()) {
         size_t row = IOSurfaceGetBytesPerRow(surf), sh = IOSurfaceGetHeight(surf);
         if ((size_t)w * (bpp ? bpp : 4) <= row && h <= sh && row % 32 == 0) {
             nvk_buffer vb;
-            if (!nvmtl_ic_get(surf, row * h, &vb)) {
-                if (!nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &vb, 0, row, &t->_i)) {
+            size_t full_need = row * sh;
+            size_t asz = IOSurfaceGetAllocSize(surf);
+            if (asz && full_need > asz) full_need = asz;
+            if (full_need < row * h) full_need = row * h;
+            uint32_t seed = IOSurfaceGetSeed(surf);
+            int got_img = 0, tag_ok = 0;
+            id mon = nil;
+            int _icr = nvmtl_ic_get_ex(surf, full_need, w, h, vkf, a8, stex, row, seed, &vb, &t->_i, &got_img, &tag_ok, &mon);
+            if (_icr == 0) atomic_fetch_add(&gProbeIcHits, 1);
+            if (_icr == 0) {
+                if (got_img || !nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &vb, 0, row, &t->_i)) {
                     t->_vramBuf = vb; t->_vramOn = YES;
+                    t->_icA8 = a8; t->_icStex = stex; t->_icRow = row;
+                    if (mon) t->_surfMonitor = mon;
                     const unsigned long long nv = atomic_fetch_add_explicit(&g_surf_vram, 1, memory_order_relaxed) + 1;
-                    uint32_t seed = IOSurfaceGetSeed(surf);
-                    int current = nvmtl_vram_tag_current(surf, 0, seed);
+                    int current;
+                    if (tag_ok > 0) current = 1;
+                    else if (tag_ok < 0) current = 0;
+                    else {
+                        current = nvmtl_vram_tag_current(surf, 0, seed);
+                        nvmtl_ic_note_tag(surf, 0, seed, current);
+                    }
                     if (current) { t->_surfSeed = seed; t->_surfSynced = YES; }
                     static _Atomic unsigned n; const unsigned k = atomic_fetch_add_explicit(&n, 1, memory_order_relaxed);
                     if (k < 8 || k % 2000 == 0)
@@ -1730,7 +1848,9 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
               (plane != 0 || pplanes > 1) ? "more than one plane" : ((size_t)w * (bpp ? bpp : 4) > prow || h > IOSurfaceGetHeight(surf)) ? "image larger than the surface"
               : (prow % 32) ? "the row is not a multiple of 32 bytes" : "the family VRAM could not be used", prow, pplanes);
     }
-    return nvmtl_vk_image_create_typed(w, h, vkf, bpp, a8, 1, stex, 2u, 1u, &t->_i);
+    const char *dcc = getenv("NVMTL_DCC");
+    return (render_target && dcc && strcmp(dcc, "1") == 0 ? nvmtl_vk_image_create_private_target : nvmtl_vk_image_create_typed)(
+        w, h, vkf, bpp, a8, 1, stex, 2u, 1u, &t->_i);
 }
 
 // A CAMetalLayer drawable with framebufferOnly=NO is, on real Metal, usable as a render target AND a compute/Core Image
@@ -1762,7 +1882,9 @@ static char nvmtl_surface_cache_key;
     }
     return [self nvmtlNewSurfaceTexture:d surface:surf plane:plane cache:cache];
 }
+extern _Atomic uint64_t gProbeTexWrap, gProbeViewHit, gProbeImports, gProbeIcHits;
 - (id<MTLTexture>)nvmtlNewSurfaceTexture:(MTLTextureDescriptor *)d surface:(IOSurfaceRef)surf plane:(NSUInteger)plane cache:(NSMapTable *)cache {
+    atomic_fetch_add(&gProbeTexWrap, 1);
     if (nvmtl_vk_init()) return nil;
     size_t w = d.width, h = d.height;
     if (!w || !h || w > UINT32_MAX || h > UINT32_MAX) return nil;
@@ -1792,6 +1914,7 @@ static char nvmtl_surface_cache_key;
     // surface must share that image, just as successful family imports do,
     // whether a wrapper reads it or writes it (the image is made writable).
     // Weak entries do not pin the image after the application's last wrapper.
+    if (backing) atomic_fetch_add(&gProbeViewHit, 1);
     if (backing && !backing->_vramOn) {
         NVMTLTexture *alias = (NVMTLTexture *)[backing newTextureViewWithPixelFormat:d.pixelFormat];
         if (alias) {
@@ -1800,7 +1923,8 @@ static char nvmtl_surface_cache_key;
             return alias;
         }
     }
-    if (nvmtl_surface_image_create(t, surf, plane, (uint32_t)w, (uint32_t)h, vkf, bpp, a8, wantStex)) {
+    if (nvmtl_surface_image_create(t, surf, plane, (uint32_t)w, (uint32_t)h, vkf, bpp, a8, wantStex,
+                                   (d.usage & MTLTextureUsageRenderTarget) != 0)) {
         nvlog("newTextureWithDescriptor:iosurface:plane: image create FAILED (%zux%zu)", w, h); return nil; }
     t->_q = nvmtl_device_queue();
     t->_surf = surf; if (surf) { CFRetain(surf); t->_surfOwned = YES; t->_clientWritten = nvmtl_busy_foreign(surf, plane) != 0; }
@@ -2751,6 +2875,14 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
               (unsigned long)(d ? d.width : 0), (unsigned long)(d ? d.height : 0), (unsigned long)(d ? d.textureType : 0), (unsigned long)(d ? d.mipmapLevelCount : 0), why);
         return nil; }
     size_t row = IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, (size_t)d.width * bpp);
+    const char *align_rt = getenv("NVMTL_ALIGN_SURFACE_RT");
+    if (align_rt && !strcmp(align_rt, "1") && nvmtl_vk_vendor() == 0x10de &&
+        (d.usage & MTLTextureUsageRenderTarget) &&
+        (f == MTLPixelFormatBGRA8Unorm || f == MTLPixelFormatBGRA8Unorm_sRGB ||
+         f == MTLPixelFormatRGBA8Unorm || f == MTLPixelFormatRGBA8Unorm_sRGB)) {
+        /* NVK renders a pitch-linear attachment directly when its row stride is 128-byte aligned. */
+        row = (row + 127) & ~(size_t)127;
+    }
     size_t alloc = IOSurfaceAlignProperty(kIOSurfaceAllocSize, row * (size_t)d.height);
     NSMutableDictionary *p = [@{ (__bridge NSString *)kIOSurfaceWidth: @(d.width), (__bridge NSString *)kIOSurfaceHeight: @(d.height),
                                  (__bridge NSString *)kIOSurfaceBytesPerElement: @(bpp), (__bridge NSString *)kIOSurfaceBytesPerRow: @(row),

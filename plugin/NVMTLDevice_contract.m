@@ -12,6 +12,7 @@
 - (NSUInteger)featureProfile { return 10002; }
 - (NSUInteger)getTimestampFrequency { return 1000000000ULL; }
 - (NSUInteger)halfFPConfig { return 0; }
+#include <mach/mach_vm.h>
 - (BOOL)isDepth24Stencil8PixelFormatSupported { return YES; }
 - (BOOL)metalAssertionsEnabled { return NO; }
 - (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(NSUInteger)a0 { return 256; }
@@ -57,7 +58,7 @@ static void nvbt(const char *tag, int *count, int max);
         nvlog("newBufferWithBytesNoCopy: managed buffers from %lu bytes get a VRAM copy (NVMTL_MANAGED_VRAM_MIN=%s)",
               (unsigned long)vramMin, e ? e : "unset");
     }
-    if (sm == MTLStorageModeManaged && a1 >= vramMin && nvmtl_vk_buffer_import_host(a0, a1, &b->_shadow) == 0) {
+    if (sm == MTLStorageModeManaged && !nvmtl_opt_managed_mode() && a1 >= vramMin && nvmtl_vk_buffer_import_host(a0, a1, &b->_shadow) == 0) {
         if (nvmtl_vk_buffer_create(a1, 0, &b->_b) == 0) {
             [b didModifyRange:NSMakeRange(0, a1)];
             { static int said; if (!said++) nvlog("newBufferWithBytesNoCopy: managed %lu bytes -> VRAM copy, caller's pages are the shadow", (unsigned long)a1); }
@@ -96,15 +97,32 @@ static void nvbt(const char *tag, int *count, int max);
         static int said; if (!said++) nvlog("newBufferWithBytesNoCopy: IMPORTED the caller's pages (%lu bytes at %p) \u2014 zero copy", (unsigned long)a1, a0);
         return b;
     }
-    if (nvmtl_vk_buffer_create(a1, 1, &b->_b) || !b->_b.map) {
+    if (nvmtl_vk_buffer_create(a1, nvmtl_opt_bar1_on() ? 2 : 1, &b->_b) || !b->_b.map) {
         nvmtl_alloc_failed("newBufferWithBytesNoCopy");
         nvlog("newBufferWithBytesNoCopy: could neither import nor allocate %lu bytes -> nil", (unsigned long)a1);
         return nil;
     }
     memcpy(b->_b.map, a0, a1);
     b->_hostPtr = a0; b->_hostLen = (size_t)a1;
-    { static int said; if (!said++) nvlog("newBufferWithBytesNoCopy: COPIED %lu bytes at %p (import alignment %zu) \u2014 resynced at every submission",
-                                          (unsigned long)a1, a0, nvmtl_vk_host_import_align()); }
+    {
+        mach_vm_address_t raddr = (mach_vm_address_t)(uintptr_t)a0;
+        mach_vm_size_t rsize = 0;
+        natural_t rdepth = 0;
+        vm_region_submap_info_data_64_t rinfo;
+        mach_msg_type_number_t rcnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+        if (mach_vm_region_recurse(mach_task_self(), &raddr, &rsize, &rdepth,
+                                   (vm_region_recurse_info_t)&rinfo, &rcnt) == KERN_SUCCESS) {
+            if (!rinfo.is_submap &&
+                raddr <= (mach_vm_address_t)(uintptr_t)a0 &&
+                (mach_vm_address_t)(uintptr_t)a0 + (mach_vm_size_t)a1 <= raddr + rsize &&
+                (rinfo.max_protection & VM_PROT_WRITE) == 0 &&
+                (rinfo.share_mode == SM_COW || rinfo.share_mode == SM_PRIVATE)) {
+                b->_hostImmutable = 1;
+            }
+        }
+    }
+    { static int said; if (!said++) nvlog("newBufferWithBytesNoCopy: COPIED %lu bytes at %p (import alignment %zu, immutable %u) \u2014 resynced at every submission",
+                                          (unsigned long)a1, a0, nvmtl_vk_host_import_align(), (unsigned)b->_hostImmutable); }
     return b;
 }
 - (id)newBufferWithDescriptor:(id)a0 { nvlog("newBufferWithDescriptor: -> nil (not built yet)"); return nil; }

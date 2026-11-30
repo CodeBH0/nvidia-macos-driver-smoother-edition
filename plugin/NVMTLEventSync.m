@@ -46,14 +46,26 @@ static int nvmtl_gsub_finish(NVMTLSubmissionPart *part) {
 // Queue keys and command-buffer references are weak. An abandoned recording is
 // never registered; completion removes committed entries without retaining VRAM.
 static NSMapTable *nvmtl_surface_writers;
+static _Atomic int g_pending_surf_writers;
+static _Atomic uint64_t g_pending_surf_bloom;
+static inline uint64_t nvmtl_surf_bloom_bits(uint64_t k) {
+    const uint64_t h1 = (k * 0x9e3779b97f4a7c15ull) >> 58;
+    const uint64_t h2 = ((k ^ (k >> 17)) * 0xbf58476d1ce4e5b9ull) >> 58;
+    return (1ull << h1) | (1ull << h2);
+}
 // surface id and plane in one tagged NSNumber: no allocation on the per-bind path (it was a formatted string)
 static id nvmtl_surface_writer_key(NVMTLTexture *t) {
     return @(((unsigned long long)IOSurfaceGetID(t->_surf) << 8) | ((unsigned long long)t->_plane & 0xff));
 }
 static BOOL nvmtl_surface_pending_write(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     if (!cb || !t || !t->_surf) return NO;
+    const uint64_t bloom = atomic_load_explicit(&g_pending_surf_bloom, memory_order_acquire);
+    if (__builtin_expect(!bloom, 1)) return NO;
+    const uint64_t rk = ((uint64_t)IOSurfaceGetID(t->_surf) << 8) | ((uint64_t)t->_plane & 0xff);
+    const uint64_t bits = nvmtl_surf_bloom_bits(rk);
+    if (__builtin_expect((bloom & bits) != bits, 1)) return NO;
     @synchronized ([NVMTLCommandBuffer class]) {
-        id key = nvmtl_surface_writer_key(t);
+        id key = @(rk);
         for (id queue in nvmtl_surface_writers.keyEnumerator) {
             NSDictionary *writes = [nvmtl_surface_writers objectForKey:queue];
             NVMTLPendingSurfaceWrite *write = writes[key];
@@ -71,12 +83,19 @@ static void nvmtl_surface_register_writes(NVMTLCommandBuffer *cb) {
     @synchronized ([NVMTLCommandBuffer class]) {
         if (!nvmtl_surface_writers) nvmtl_surface_writers = [NSMapTable weakToStrongObjectsMapTable];
         NSMutableDictionary *writes = [nvmtl_surface_writers objectForKey:cb->_queue];
+        uint64_t addBloom = 0;
         for (NVMTLSubmissionPart *part in cb->_parts) for (NVMTLTexture *t in part->surfaces) {
             if (!t->_surf) continue;
             if (!writes) { writes = [NSMutableDictionary new]; [nvmtl_surface_writers setObject:writes forKey:cb->_queue]; }
             NVMTLPendingSurfaceWrite *write = [NVMTLPendingSurfaceWrite new];
             write->buffer = cb; write->texture = t; write->seed = IOSurfaceGetSeed(t->_surf);
-            writes[nvmtl_surface_writer_key(t)] = write;
+            const uint64_t rk = ((uint64_t)IOSurfaceGetID(t->_surf) << 8) | ((uint64_t)t->_plane & 0xff);
+            writes[@(rk)] = write;
+            addBloom |= nvmtl_surf_bloom_bits(rk);
+        }
+        if (addBloom) {
+            atomic_fetch_or_explicit(&g_pending_surf_bloom, addBloom, memory_order_release);
+            atomic_store_explicit(&g_pending_surf_writers, 1, memory_order_release);
         }
     }
 }
@@ -135,6 +154,18 @@ static BOOL nvmtl_ws_surface_wait(void) {
 // a page-off waiting for a mark holds the accelerator lock, and the release it waits for must always get through.
 static NSCountedSet *nvmtl_ws_pending_holds;
 static NSMutableDictionary<NSNumber *, NSMutableArray<NVMTLDeferredPublication *> *> *nvmtl_ws_deferred;
+static NSMutableDictionary<NSNumber *, NSNumber *> *nvmtl_ws_dirtied_seed;
+static BOOL nvmtl_opt_wsmark_on(void) {
+    static _Atomic uint64_t next; static _Atomic int on;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t due = atomic_load_explicit(&next, memory_order_relaxed);
+    if (now >= due && atomic_compare_exchange_strong(&next, &due, now + 250000000ull)) {
+        int v = nvmtl_ws_opt_on("wsmark");
+        if (v != atomic_exchange_explicit(&on, v, memory_order_relaxed))
+            nvlog("opt: ws_mark_pending dedup %s", v ? "ON" : "OFF");
+    }
+    return atomic_load_explicit(&on, memory_order_relaxed) != 0;
+}
 static NSObject *nvmtl_ws_lock(void) {
     static NSObject *lock; static dispatch_once_t once;
     dispatch_once(&once, ^{ lock = [NSObject new]; });
@@ -154,6 +185,41 @@ static void nvmtl_ws_defer(NVMTLCommandBuffer *owner, NVMTLTexture *t, BOOL dirt
     }
 }
 // One holder lets go of a surface. The last one releases the kernel mark and moves the textures waiting for it to settled.
+// Cross-frame cache of surfaces already marked VRAM-newest in NVAccel at a given (sid, seed, allocSize).
+// NVAccel never clears vramNewest/fPluginWroteCookie on flip or GPU-mark release; only a CPU lock/page-off
+// clears it, which always advances IOSurfaceGetSeed. 5s TTL bounds staleness across rare sid reuse.
+#define NVMTL_WSDC_N 256
+typedef struct { uint32_t sid, seed; size_t alloc_size; uint64_t stamp_ns; } nvmtl_wsdc_ent;
+static nvmtl_wsdc_ent g_wsdc[NVMTL_WSDC_N];
+static os_unfair_lock g_wsdc_lock = OS_UNFAIR_LOCK_INIT;
+static int nvmtl_wsdc_hit(uint32_t sid, uint32_t seed, size_t alloc_size, uint64_t now) {
+    const uint32_t h = (sid * 2654435761u) & (NVMTL_WSDC_N - 1u);
+    os_unfair_lock_lock(&g_wsdc_lock);
+    for (uint32_t p = 0; p < 4; p++) {
+        nvmtl_wsdc_ent *e = &g_wsdc[(h + p) & (NVMTL_WSDC_N - 1u)];
+        if (e->sid == sid) {
+            int ok = (e->seed == seed && e->alloc_size == alloc_size && now >= e->stamp_ns && (now - e->stamp_ns) < 5000000000ull);
+            os_unfair_lock_unlock(&g_wsdc_lock);
+            return ok;
+        }
+    }
+    os_unfair_lock_unlock(&g_wsdc_lock);
+    return 0;
+}
+static void nvmtl_wsdc_put(uint32_t sid, uint32_t seed, size_t alloc_size, uint64_t now) {
+    const uint32_t h = (sid * 2654435761u) & (NVMTL_WSDC_N - 1u);
+    os_unfair_lock_lock(&g_wsdc_lock);
+    uint32_t pick = h, oldest = h; uint64_t old_ts = UINT64_MAX;
+    for (uint32_t p = 0; p < 4; p++) {
+        uint32_t idx = (h + p) & (NVMTL_WSDC_N - 1u);
+        if (g_wsdc[idx].sid == sid || g_wsdc[idx].sid == 0) { pick = idx; oldest = idx; break; }
+        if (g_wsdc[idx].stamp_ns < old_ts) { old_ts = g_wsdc[idx].stamp_ns; oldest = idx; }
+    }
+    nvmtl_wsdc_ent *e = &g_wsdc[oldest];
+    e->sid = sid; e->seed = seed; e->alloc_size = alloc_size; e->stamp_ns = now;
+    (void)pick;
+    os_unfair_lock_unlock(&g_wsdc_lock);
+}
 static void nvmtl_ws_release(NVMTLSurfaceHolds *holds, uint32_t sid, NSMutableArray *settled) {
     NSNumber *n = @(sid);
     @synchronized (nvmtl_ws_lock()) {
@@ -207,20 +273,39 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
     if (!ids) return;
     NVMTLSurfaceHolds *holds = [NVMTLSurfaceHolds new];
     holds->ids = ids; holds->early = nvmtl_ws_surface_wait();
+    const BOOL dedup = nvmtl_opt_wsmark_on();
     if (holds->early) {
-        // One kernel mark per surface plane per commit. A surface that several parts of this command buffer write, or
-        // that several textures (views, planes' wrappers) share, was marked once for each of them, back to back with no
-        // GPU or CPU work between: each mark is an ioctl that takes the accelerator lock, and WindowServer pays them on
-        // every composite (#566). The first mark's answer stands for the rest of this loop.
+        // One kernel mark per surface plane per commit. When dedup is on and a surface is ALREADY held pending
+        // by an earlier in-flight CB in this process (so no page-off can have intervened) at the same seed,
+        // skip the redundant nvmtl_vk_surface_dirty ioctl too.
         NSMutableSet *dirtied = [NSMutableSet new];
         NSMutableDictionary<NSNumber *, NSNumber *> *marked = [NSMutableDictionary new];
+        const uint64_t now_dc = dedup ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
         for (NVMTLSubmissionPart *part in cb->_parts) {
             if (![part isKindOfClass:[NVMTLSubmissionPart class]]) continue;
             for (NVMTLTexture *t in part->surfaces) {
                 if (!t->_surf || !t->_vramOn) continue;
                 const uint32_t sid = (uint32_t)IOSurfaceGetID(t->_surf), plane = (uint32_t)t->_plane;
                 NSNumber *key = @(((uint64_t)sid << 8) | (plane & 0xffu)), *done = marked[key];
-                if (!done) { done = @(nvmtl_vk_surface_dirty(sid, plane)); marked[key] = done; }
+                if (!done) {
+                    BOOL skipDirty = NO;
+                    const size_t asz = (dedup && plane == 0) ? IOSurfaceGetAllocSize(t->_surf) : 0;
+                    if (dedup && plane == 0) {
+                        const uint32_t curSeed = IOSurfaceGetSeed(t->_surf);
+                        if (nvmtl_wsdc_hit(sid, curSeed, asz, now_dc)) skipDirty = YES;
+                    }
+                    if (skipDirty) {
+                        done = @0;
+                    } else {
+                        int rc = nvmtl_vk_surface_dirty(sid, plane);
+                        done = @(rc);
+                        if (rc == 0 && dedup && plane == 0) {
+                            const uint32_t newSeed = IOSurfaceGetSeed(t->_surf);
+                            nvmtl_wsdc_put(sid, newSeed, asz, now_dc);
+                        }
+                    }
+                    marked[key] = done;
+                }
                 if (!done.intValue) [dirtied addObject:t];
             }
         }
@@ -228,7 +313,11 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
     }
     @synchronized (nvmtl_ws_lock()) {
         if (!nvmtl_ws_pending_holds) nvmtl_ws_pending_holds = [NSCountedSet new];
-        for (NSNumber *n in ids) { [nvmtl_ws_pending_holds addObject:n]; nvmtl_ws_mark(n.unsignedIntValue, YES); }
+        for (NSNumber *n in ids) {
+            const NSUInteger prev = [nvmtl_ws_pending_holds countForObject:n];
+            [nvmtl_ws_pending_holds addObject:n];
+            if (!dedup || prev == 0) nvmtl_ws_mark(n.unsignedIntValue, YES);
+        }
     }
     objc_setAssociatedObject(cb, nvmtl_ws_marks_key, holds, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
@@ -279,6 +368,13 @@ static void nvmtl_surface_finish_writes(NVMTLCommandBuffer *cb) {
             if (!write->buffer || write->buffer == cb) [writes removeObjectForKey:key];
         }
         if (!writes.count) [nvmtl_surface_writers removeObjectForKey:cb->_queue];
+        uint64_t bloom = 0;
+        for (id queue in nvmtl_surface_writers.keyEnumerator) {
+            NSDictionary *w = [nvmtl_surface_writers objectForKey:queue];
+            for (NSNumber *k in w) bloom |= nvmtl_surf_bloom_bits([k unsignedLongLongValue]);
+        }
+        atomic_store_explicit(&g_pending_surf_bloom, bloom, memory_order_release);
+        if (!bloom) atomic_store_explicit(&g_pending_surf_writers, 0, memory_order_release);
     }
 }
 
@@ -558,12 +654,12 @@ static int nvmtl_skip_empty_on(void) {
 }
 - (void)nvmtlFinishCallbacks {
     if (nvmtl_cbt_on() && _cbtSeq)
-        // C seq create commit firstSubmit gpuStart gpuEnd fenceSeen done nDispatch firstKernel (ns, CLOCK_UPTIME_RAW)
-        nvmtl_cbt_line("C %llu %llu %llu %llu %llu %llu %llu %llu %u %s\n", (unsigned long long)_cbtSeq,
+        // C seq create commit firstSubmit gpuStart gpuEnd fenceSeen done nEnc nDispatch firstKernel (ns, CLOCK_UPTIME_RAW)
+        nvmtl_cbt_line("C %llu %llu %llu %llu %llu %llu %llu %llu %u %u %s\n", (unsigned long long)_cbtSeq,
             (unsigned long long)_cbtCreate, (unsigned long long)_cbtCommit, (unsigned long long)(_legacyKernelStart * 1e9),
             (unsigned long long)(_gpuStart * 1e9), (unsigned long long)(_gpuEnd * 1e9),
             (unsigned long long)(_gpuTimingSeen ? _gpuTiming.host_after_ns : 0), (unsigned long long)nvmtl_cbt_now(),
-            _cbtND, _cbtK[0] ? _cbtK : "-");
+            _nEnc, _cbtND, _cbtK[0] ? _cbtK : "-");
     [_completionCondition lock];
     NSArray *handlers = [_handlers copy]; [_handlers removeAllObjects];
     [self nvmtlDispatchHandlers:handlers scheduled:NO];
@@ -616,23 +712,71 @@ static void nvmtl_gsub_census(void) {
 // A texture over a copy-backed buffer must refresh the same bytes as a direct
 // buffer binding. Keep direct managed-buffer writeback and copy each backing once.
 static NSArray<NVMTLBuffer *> *nvmtl_submission_copies(NSSet *resources, BOOL writtenOnly) {
+    if (!resources) return nil;
+    static Class clsResSet, clsBuf, clsTex, clsPin;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        clsResSet = [NVMTLResSet class];
+        clsBuf = [NVMTLBuffer class];
+        clsTex = [NVMTLTexture class];
+        clsPin = [NVMTLHeapPin class];
+    });
+    if (object_getClass(resources) == clsResSet) {
+        __unsafe_unretained NVMTLResSet *rs = (NVMTLResSet *)resources;
+        if (!rs->_hasCopyCand || !rs->_cnt) return nil;
+        NSMutableSet<NVMTLBuffer *> *copies = nil;
+        const uint32_t n = rs->_cnt;
+        const void *const *items = rs->_items;
+        for (uint32_t i = 0; i < n; i++) {
+            __unsafe_unretained id resource = (__bridge id)items[i];
+            Class c = object_getClass(resource);
+            if (c == clsPin) {
+                __unsafe_unretained NVMTLHeapPin *pin = (NVMTLHeapPin *)resource;
+                NSArray *nested = nvmtl_submission_copies([NSSet setWithArray:[pin allCopyCandidates]], writtenOnly);
+                if (nested.count) { if (!copies) copies = [NSMutableSet new]; [copies addObjectsFromArray:nested]; }
+                continue;
+            }
+            __unsafe_unretained NVMTLBuffer *buffer = nil;
+            if (c == clsBuf) buffer = (NVMTLBuffer *)resource;
+            else if (c == clsTex) {
+                __unsafe_unretained NVMTLTexture *texture = (NVMTLTexture *)resource;
+                if (writtenOnly && texture->_usage != MTLTextureUsageUnknown &&
+                    !(texture->_usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget))) continue;
+                buffer = texture->_backBuf ?: (texture->_parent ? texture->_parent->_backBuf : nil);
+            } else if ([resource isKindOfClass:clsPin]) {
+                NSArray *nested = nvmtl_submission_copies([NSSet setWithArray:[(NVMTLHeapPin *)resource allCopyCandidates]], writtenOnly);
+                if (nested.count) { if (!copies) copies = [NSMutableSet new]; [copies addObjectsFromArray:nested]; }
+                continue;
+            } else if ([resource isKindOfClass:clsBuf]) buffer = (NVMTLBuffer *)resource;
+            else if ([resource isKindOfClass:clsTex]) {
+                __unsafe_unretained NVMTLTexture *texture = (NVMTLTexture *)resource;
+                if (writtenOnly && texture->_usage != MTLTextureUsageUnknown &&
+                    !(texture->_usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget))) continue;
+                buffer = texture->_backBuf ?: (texture->_parent ? texture->_parent->_backBuf : nil);
+            }
+            if (!buffer || ((!buffer->_hostPtr || buffer->_hostImmutable) && !buffer->_shadow.map)) continue;
+            if (!copies) copies = [NSMutableSet new];
+            [copies addObject:buffer];
+        }
+        return copies.allObjects;
+    }
     NSMutableSet<NVMTLBuffer *> *copies = nil;
     for (id resource in resources) {
-        if ([resource isKindOfClass:[NVMTLHeapPin class]]) {   // a used heap: its members with a host copy
+        if ([resource isKindOfClass:clsPin]) {   // a used heap: its members with a host copy
             NVMTLHeapPin *pin = resource;
             NSArray *nested = nvmtl_submission_copies([NSSet setWithArray:[pin allCopyCandidates]], writtenOnly);
             if (nested.count) { if (!copies) copies = [NSMutableSet new]; [copies addObjectsFromArray:nested]; }
             continue;
         }
         NVMTLBuffer *buffer = nil;
-        if ([resource isKindOfClass:[NVMTLBuffer class]]) buffer = resource;
-        else if ([resource isKindOfClass:[NVMTLTexture class]]) {
+        if ([resource isKindOfClass:clsBuf]) buffer = resource;
+        else if ([resource isKindOfClass:clsTex]) {
             NVMTLTexture *texture = resource;
             if (writtenOnly && texture->_usage != MTLTextureUsageUnknown &&
                 !(texture->_usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget))) continue;
             buffer = texture->_backBuf ?: (texture->_parent ? texture->_parent->_backBuf : nil);
         }
-        if (!buffer || (!buffer->_hostPtr && !buffer->_shadow.map)) continue;
+        if (!buffer || ((!buffer->_hostPtr || buffer->_hostImmutable) && !buffer->_shadow.map)) continue;
         if (!copies) copies = [NSMutableSet new];
         [copies addObject:buffer];
     }
@@ -725,6 +869,16 @@ static void nvmtl_ahead_kick(void);
 static void nvmtl_gsub_ahead_pass1(void);
 static void nvmtl_gsub_ahead_pass(void) {
     pthread_mutex_lock(&nvmtl_ahead_submit_lock);
+    for (int round = 0; round < 64; round++) {
+        const unsigned long long before = atomic_load(&gEvFold);
+        nvmtl_gsub_ahead_pass1();
+        if (atomic_load(&gEvFold) == before) break;
+    }
+    pthread_mutex_unlock(&nvmtl_ahead_submit_lock);
+}
+static void nvmtl_gsub_ahead_try_direct(void) {
+    if (!nvmtl_gsub_ahead_on()) return;
+    if (pthread_mutex_trylock(&nvmtl_ahead_submit_lock) != 0) return;
     for (int round = 0; round < 64; round++) {
         const unsigned long long before = atomic_load(&gEvFold);
         nvmtl_gsub_ahead_pass1();
@@ -861,7 +1015,12 @@ static void nvmtl_gsub_ahead_pass1(void) {
         [self nvmtlFinishExecution:nil]; }
     return YES;
 }
+extern _Atomic uint64_t gProbeLockNs, gProbeMarkNs, gProbeRegNs, gProbePumpNs;
+extern void nvmtl_probe_slow(const char *, uint64_t);
+extern int nvmtl_vk_probe_on(void);
 - (void)nvmtlSubmitWithEvents {
+    const int prb = nvmtl_vk_probe_on();
+    uint64_t _t0 = prb ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
     @synchronized ([NVMTLCommandBuffer class]) {
         if (_committed) return;
         [self nvmtlReserveQueue];
@@ -871,17 +1030,18 @@ static void nvmtl_gsub_ahead_pass1(void) {
         [self nvmtlSealPartWithSignal:nil value:0 restart:NO];
         [self nvmtlUpdateScheduleAfterPublish];
     }
-    // the commit's kernel marks can wait for the accelerator lock, so they go in outside the class lock (see
-    // nvmtl_ws_mark_pending). This command buffer is committed and holds its queue reservation, but nothing submits it
-    // (_commitMarking stops the submit-ahead pass) or completes it (it is not pending yet) before its marks are in.
+    if (prb) { const uint64_t _dLock = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - _t0; atomic_fetch_add(&gProbeLockNs, _dLock); if (_dLock > 5000000ull) nvmtl_probe_slow("lock", _dLock); _t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW); }
     nvmtl_ws_mark_pending(self);
+    if (prb) { const uint64_t _dMark = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - _t0; atomic_fetch_add(&gProbeMarkNs, _dMark); if (_dMark > 5000000ull) nvmtl_probe_slow("mark", _dMark); _t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW); }
     @synchronized ([NVMTLCommandBuffer class]) {
         _commitMarking = NO;
         nvmtl_surface_register_writes(self);
+        if (prb) { const uint64_t _dReg = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - _t0; atomic_fetch_add(&gProbeRegNs, _dReg); if (_dReg > 5000000ull) nvmtl_probe_slow("reg", _dReg); _t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW); }
         nvmtl_busy_mark_commit(self);
         if (!nvmtl_pending_buffers) nvmtl_pending_buffers = [NSMutableArray new];
         [nvmtl_pending_buffers addObject:self];
         nvmtl_pump_buffers();
+        if (prb) { const uint64_t _dPump = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - _t0; atomic_fetch_add(&gProbePumpNs, _dPump); if (_dPump > 5000000ull) nvmtl_probe_slow("pump", _dPump); }
     }
 }
 @end

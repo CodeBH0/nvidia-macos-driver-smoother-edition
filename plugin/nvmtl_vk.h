@@ -25,7 +25,8 @@ typedef struct { void *img; void *mem; void *view; uint32_t w, h; size_t alloc; 
                  void *pool; size_t poff, poollen; /* NVMTL_IMAGE_POOL: the pool block this image lives in and its reserved range */
                  size_t hz_off, hz_len;   /* placed: the image's byte range of mem, for the hazard model (0 = all of mem) */
                  void *sparse;   /* a sparse image (NVMTL_SPARSE_TEXTURES=1): its nvmtl_vk_sparse_info, freed with the image */
-                 uint8_t hz_ut; } nvk_image;   /* hazard model: 0 not yet known, 1 tracked, 2 untracked (Metal hazardTrackingMode) */
+                 uint8_t hz_ut;   /* hazard model: 0 not yet known, 1 tracked, 2 untracked (Metal hazardTrackingMode) */
+                 uint8_t ipark_key; } nvk_image;
 #define NVMTL_NVAR 16
 #define NVMTL_NVAR_MAX 4096
 #define NVMTL_NCOL 8
@@ -35,6 +36,15 @@ typedef struct { void *img; void *mem; void *view; uint32_t w, h; size_t alloc; 
 #define NVMTL_LOAD_DEPTH 2u
 #define NVMTL_LOAD_STENCIL 4u
 #define NVMTL_LOAD_ALL 0x3ffu
+// "this attachment's previous contents are not needed" (Metal's MTLLoadActionDontCare). The bits sit above the load
+// bits (10..14 unused, colours 15..22, depth 23, stencil 24), so a load mask carries them without another field.
+// A pass built from a mask with one of these uses VK_ATTACHMENT_LOAD_OP_DONT_CARE for that attachment: neither a read
+// (what LOAD costs: a full extra pass of DRAM traffic per render pass) nor a clear write before the draws.
+// They are cleared wherever a pass is resumed and has to keep what earlier segments wrote.
+#define NVMTL_DISCARD_COLOUR(i) ((i) ? (1u << (15 + (i))) : (1u << 15))
+#define NVMTL_DISCARD_DEPTH (1u << 23)
+#define NVMTL_DISCARD_STENCIL (1u << 24)
+#define NVMTL_DISCARD_ALL ((0xffu << 15) | (3u << 23))
 typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfmt; uint32_t stex_hi[2];
     void *rpv[4]; uint32_t cfmt;
     void *mod; uint32_t nvar, capvar; struct nvmtl_cvar { uint32_t l[3]; void *pipe; } *var;
@@ -102,7 +112,7 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                  unsigned direct_sass;   /* recorded a dispatch of compiled machine code: never reuse this pool */
                  void *occlusion_pages; uint32_t occlusion_count;
                  void *timing_pool; nvmtl_gpu_interval timing;
-                 void *pt_pool; unsigned pt_n, pt_open; uint32_t pt_w[128], pt_h[128], pt_f[128]; uint32_t pt_fs[128][4];
+                 void *pt_pool; unsigned pt_n, pt_open; uint32_t pr_sc_w, pr_sc_h; uint32_t pt_w[128], pt_h[128], pt_f[128], pt_ld[128]; uint32_t pt_fs[128][4]; uint32_t pt_tg[128], pt_dw[128], pt_dh[128]; unsigned pt_has_sc; int32_t pt_x0, pt_y0, pt_x1, pt_y1;
                  /* NVMTL_DISPATCH_TIME: per-dispatch timestamps, allocated on first use */
                  void *dt_pool; unsigned dt_n; struct nvmtl_dt_rec *dt;
                  void *counter_recording; unsigned counter_error;
@@ -128,6 +138,10 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                  /* the encoder's depth bounds (setDepthTestMinBound:maxBound:), re-emitted when a pipeline that has them as
                     dynamic state is bound, since binding a pipeline without them leaves that state undefined */
                  uint8_t db_on; float db_lo, db_hi;
+                 const void *last_static_fn[2];
+                 uint8_t topo_set, topo_restart, dyn_mod;
+                 int8_t last_cull; uint8_t last_vp_ok, last_sc_ok, skip_def_vp, skip_def_sc;
+                 float last_vp[6]; int32_t last_sc[4];
                  int dead; /* made after the device was lost: records nothing, submits as "device removed" (nvmtl_vk_cmd_begin) */
                } nvk_cmdbuf;
 int  nvmtl_vk_init(void);
@@ -444,7 +458,13 @@ int nvmtl_vk_cmd_icb_mask(nvk_cmdbuf *c, nvk_buffer *args, nvk_buffer *range, si
 void nvmtl_vk_cmd_draw_indexed_indirect(nvk_cmdbuf *c, nvk_buffer *idx, size_t idxOff, int is32, nvk_buffer *b, size_t off);
 void nvmtl_vk_cmd_dispatch_indirect(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffer *b, size_t off);
 void nvmtl_vk_cmd_barrier(nvk_cmdbuf *c);
+void nvmtl_vk_cmd_barrier_gfx(nvk_cmdbuf *c);
+void nvmtl_vk_cmd_barrier_gpu(nvk_cmdbuf *c, int need_indirect);
 void nvmtl_vk_cmd_barrier_c2c(nvk_cmdbuf *c);
+void nvmtl_hz_restart_barrier(nvk_cmdbuf *c, int force_full);
+int  nvmtl_opt_bar1_on(void);
+int  nvmtl_opt_managed_mode(void);
+int  nvmtl_ws_opt_on(const char *name);
 /* Barrier census: which site asked for each full barrier. An encoder names its site before the call; a call from inside
    the Vulkan layer (copies, uploads, clears) counts as the layer's own. nvmtl_vk_bar_counts reads the totals. */
 enum { NVMTL_BARS_LAYER, NVMTL_BARS_FIRST_DISPATCH, NVMTL_BARS_LATER_DISPATCH, NVMTL_BARS_ENCODER_END, NVMTL_BARS_OWED_FLUSH,
@@ -509,6 +529,10 @@ size_t nvmtl_vk_allocated_bytes(void);
 uint64_t nvmtl_vk_buffer_address(nvk_buffer *b);
 
 int nvmtl_vk_image_create_typed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, nvk_image *out);
+int nvmtl_vk_image_create_private_target(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips,
+                                         int storage, uint32_t mtl_type, uint32_t layers, nvk_image *out);
+int nvmtl_vk_ipark_put(nvk_image *img);
+void nvmtl_vk_cmd_tex_barrier(nvk_cmdbuf *c);
 typedef struct { void *mem; void *map; size_t size; uint32_t memtype; int host_visible; } nvk_heap;
 int  nvmtl_vk_heap_create(size_t size, int host_visible, nvk_heap *out);
 void nvmtl_vk_image_parked(nvk_image *i);     /* the image went to a park for reuse (alive, recyclable) */
