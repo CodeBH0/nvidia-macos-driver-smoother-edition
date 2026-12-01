@@ -26,7 +26,8 @@ typedef struct { void *img; void *mem; void *view; uint32_t w, h; size_t alloc; 
                  size_t hz_off, hz_len;   /* placed: the image's byte range of mem, for the hazard model (0 = all of mem) */
                  void *sparse;   /* a sparse image (NVMTL_SPARSE_TEXTURES=1): its nvmtl_vk_sparse_info, freed with the image */
                  uint8_t hz_ut;   /* hazard model: 0 not yet known, 1 tracked, 2 untracked (Metal hazardTrackingMode) */
-                 uint8_t ipark_key; } nvk_image;
+                 uint8_t ipark_key;
+                 uint32_t hz_surf_id; /* canonical IOSurfaceID for hazard tracking across multiple imports */ } nvk_image;
 #define NVMTL_NVAR 16
 #define NVMTL_NVAR_MAX 4096
 #define NVMTL_NCOL 8
@@ -57,6 +58,7 @@ typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfm
     uint64_t bmask[4]; uint32_t bmask_ok;
     uint64_t gmask[2][4]; uint32_t gmask_ok;
     uint64_t gmask2[2][4], bmask2[4]; uint32_t gmask2_ok, bmask2_ok;   /* the same with the framebuffer-fetch set (3) left out like the heap (NVMTL_DESC_MASK) */
+    uint8_t hz_heap_set[2];   /* 1 when stage's SPIR-V uses the bindless heap (set 2), so gmask/bmask omits texture bindings 32..159 */
     uint32_t ag_mask, ag_req; void *ag_src; size_t ag_srcn; void *ag_safe;
     uint64_t shape_identity;
     uint32_t lin;
@@ -302,6 +304,7 @@ void nvmtl_hz_encoder_end(nvk_cmdbuf *c);
 void nvmtl_hz_force_full(nvk_cmdbuf *c, int keep_nodep);
 int  nvmtl_hz_nodep(nvk_cmdbuf *c);
 int  nvmtl_hz_heaps_all(void);
+int  nvmtl_hz_track_untracked_res(void);
 void nvmtl_hz_declare_buffer(nvk_cmdbuf *c, const nvk_buffer *b, int w, int index);
 void nvmtl_hz_declare_image(nvk_cmdbuf *c, const nvk_image *im, int w);
 void nvmtl_hz_declare_any(nvk_cmdbuf *c, int w);

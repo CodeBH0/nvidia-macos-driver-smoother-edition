@@ -3020,6 +3020,7 @@ static int nvmtl_vk_ipark_take(uint32_t w, uint32_t h, uint32_t vkfmt, uint8_t k
         const nvk_image *e = &g_ipark[i].img;
         if (e->w == w && e->h == h && e->fmt == vkfmt && e->ipark_key == key) {
             *out = *e;
+            out->hz_ut = 0; out->hz_surf_id = 0;
             g_ipark_bytes = g_ipark_bytes >= e->alloc ? g_ipark_bytes - e->alloc : 0;
             g_ipark[i] = g_ipark[--g_ipark_n];
             pthread_mutex_unlock(&g_ipark_lock);
@@ -6487,6 +6488,8 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
     if (!nvmtl_spirv_ok(vs, vn, "vertex module") || !nvmtl_spirv_ok(fs, fn, "fragment module")) return -1;
     if (!td) out->gmask_ok = (uint32_t)(nvmtl_spirv_bmask(vs, vn, out->gmask[0]) && nvmtl_spirv_bmask(fs, fn, out->gmask[1]));
     if (!td) out->gmask2_ok = (uint32_t)(nvmtl_spirv_bmask_x(vs, vn, out->gmask2[0], 1) && nvmtl_spirv_bmask_x(fs, fn, out->gmask2[1], 1));
+    out->hz_heap_set[0] = (uint8_t)(nvmtl_spirv_uses_set(vs, vn / 4, 2) != 0);
+    out->hz_heap_set[1] = (uint8_t)(nvmtl_spirv_uses_set(fs, fn / 4, 2) != 0);
     VkShaderModuleCreateInfo vsm = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, vn, (const uint32_t *)vs };
     uint32_t *fcopy = (uint32_t *)malloc(fn);
     if (!fcopy) { nvlog("vk: out of memory copying the fragment module"); return -1; }
@@ -6744,6 +6747,7 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
     out->lin = nvmtl_spirv_has_specid(cs, n / 4, 3);
     out->bmask_ok = (uint32_t)nvmtl_spirv_bmask(cs, n, out->bmask);
     out->bmask2_ok = (uint32_t)nvmtl_spirv_bmask_x(cs, n, out->bmask2, 1);
+    out->hz_heap_set[0] = (uint8_t)(nvmtl_spirv_uses_set(cs, n / 4, 2) != 0);
     VkShaderModuleCreateInfo smi = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, n, (const uint32_t *)cs };
     VkShaderModule mod = VK_NULL_HANDLE;
     VKCK(pvkCreateShaderModule(g_dev, &smi, NULL, &mod), "vkCreateShaderModule(compute)");
@@ -8129,13 +8133,6 @@ static int nvmtl_vk_cmd_begin_pass_body(nvk_cmdbuf *c, const nvk_pass *ps, nvk_p
         if ((ps->colfmt[i] ? ps->colfmt[i] : img->fmt) != cf[i]) { static int said; if (said++ < 4) nvlog("begin_render: colour %u: the pipeline's format %u draws into a format-%u attachment - pass REFUSED", i, cf[i], ps->colfmt[i] ? ps->colfmt[i] : img->fmt); return -1; }
     }
     if (p->has_depth && !ps->dsview) { nvlog("begin_render: pipeline has a depth attachment but the encoder has no depth texture — pass REFUSED"); return -1; }
-    // Hazard model (NVMTL_HAZARD): decide this pass's barrier before its transitions, so a transition of an image no
-    // earlier encoder touched needs no wait (nvmtl_hz_clean_src).
-    hz_state *hzs = NULL; int hz_nodep = 0;
-    if (nvmtl_hz_mode() > 0 && !c->in_rp && (hzs = hz_get(c->cb, 1))) {
-        const int elig = nvmtl_hz_dyn_ready() && p->samples <= 1 && ps->layers <= 1 && !p->view_mask && !p->fetch_mask && !c->hz_force_full && pattern.count <= 1;
-        hz_nodep = hz_pass_decide(c, hzs, ps, p, ncol, cf, elig);
-    }
     if (p->has_depth && ps->ds) {
         uint32_t ds_s = ps->ds->samples > 1 ? ps->ds->samples : 1u, p_s = p->samples > 1 ? p->samples : 1u;
         if (ds_s != p_s) { nvlog("begin_render: apps2 pipeline has %u samples but the depth target has %u — pass REFUSED", p_s, ds_s); return -1; }
@@ -8241,6 +8238,13 @@ static int nvmtl_vk_cmd_begin_pass_body(nvk_cmdbuf *c, const nvk_pass *ps, nvk_p
     if (dres) { views[nviews++] = (VkImageView)ps->dresview; if (ps->dres) ps->dres->layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL; }
     const char *mvwhy = NULL; const uint32_t fblayers = nvmtl_mv_framebuffer_layers(p->view_mask, ps->layers, &mvwhy);
     if (!fblayers) { nvlog("begin_render: vertex amplification: %s (%u layer(s), views 0x%x) - pass REFUSED", mvwhy, ps->layers, p->view_mask); return -1; }
+    // Hazard model (NVMTL_HAZARD): decide this pass's barrier after all pass validation and any pre-pass clears
+    // (fullclear / apps2 unused-colour clears) so no refusal or clear can clobber hzs->pend[].
+    hz_state *hzs = NULL; int hz_nodep = 0;
+    if (nvmtl_hz_mode() > 0 && !c->in_rp && (hzs = hz_get(c->cb, 1))) {
+        const int elig = nvmtl_hz_dyn_ready() && p->samples <= 1 && ps->layers <= 1 && !p->view_mask && !p->fetch_mask && !c->hz_force_full && pattern.count <= 1;
+        hz_nodep = hz_pass_decide(c, hzs, ps, p, ncol, cf, elig);
+    }
     const int use_dyn = (hzs && hz_nodep && nvmtl_hz_mode() == 1);
     VkRenderPassBeginInfo rbi;
     VkClearValue cv[2 * NVMTL_NCOL + 1]; uint32_t ncv = 0;
@@ -8667,6 +8671,7 @@ int nvmtl_vk_cmd_empty_pass(nvk_cmdbuf *c, const nvk_pass *ps)
     if (!p) { static int said; if (!said++) nvlog("encoder: apps2 no empty pass for this shape (%u kept) — its clears and resolves are NOT applied", g_nshapes); return -1; }
     if (nvmtl_vk_cmd_begin_pass(c, ps, p)) return -1;
     nvmtl_vk_cmd_end_render(c);
+    nvmtl_hz_encoder_end(c);
     return 0;
 }
 int nvmtl_vk_cmd_begin_render(nvk_cmdbuf *c, nvk_image *img, nvk_pipeline *p, const float clear[4])
@@ -8727,6 +8732,14 @@ static void nvmtl_vk_zero_dummies(void)
 
 int nvmtl_vk_cmd_clear_image(nvk_cmdbuf *c, nvk_image *img, const float clear[4])
 {
+    hz_state *hzs = nvmtl_hz_mode() > 0 && !c->in_rp ? hz_get(c->cb, 1) : NULL;
+    hz_ent hze = {0};
+    if (hzs) {
+        hze = hz_key_image(img, 1); hze.src = HZS_CLEAR;
+        if (hze.mem && hzs->n > hzs->nidx) hz_index_to(hzs, hzs->n);
+        uint32_t who;
+        if (hzs->all || hz_hits(hzs, &hze, hzs->n, &who)) hz_barrier(c, hzs, 0);
+    }
     VkImageSubresourceRange range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
     VkImageMemoryBarrier toDst = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
         0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -8734,10 +8747,9 @@ int nvmtl_vk_cmd_clear_image(nvk_cmdbuf *c, nvk_image *img, const float clear[4]
     pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                           0, 0, NULL, 0, NULL, 1, &toDst);
     VkClearColorValue cv; nvmtl_clear_colour(&cv, img->fmt, clear);
-    hz_state *hzs = nvmtl_hz_mode() > 0 && !c->in_rp ? hz_get(c->cb, 1) : NULL;
     if (hzs) hzs->arm_any = 1;
     pvkCmdClearColorImage(c->cb, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cv, 1, &range);
-    if (hzs) { hz_ent e = hz_key_image(img, 1); e.src = HZS_CLEAR; hz_append(hzs, &e); hz_close_region(hzs); hzs->debt = 1; HZC(HZC_CLEAR); }
+    if (hzs) { hz_append(hzs, &hze); hz_close_region(hzs); hzs->debt = 1; HZC(HZC_CLEAR); }
     VkImageMemoryBarrier toSrc = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
         VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,

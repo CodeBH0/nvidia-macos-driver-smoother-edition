@@ -170,6 +170,22 @@ int nvmtl_hz_heaps_all(void)
                                                                            : "follows Metal: untracked resources and heaps add nothing; a tracked heap is its own memory", e ? e : "unset"); }
     return f;
 }
+// In WindowServer, track untracked resources (such as 2 MiB MTLHeap scratch textures) by their exact (mem, lo, hi)
+// range so CoreAnimation heap recycling never races under NVMTL_HAZARD=1; opt-out via NVMTL_HAZARD_HEAPS=metal.
+int nvmtl_hz_track_untracked_res(void)
+{
+    static int f = -1;
+    if (f < 0) {
+        const char *e = getenv("NVMTL_HAZARD_HEAPS");
+        if (e && !strcmp(e, "all")) f = 1;
+        else if (e && !strcmp(e, "metal")) f = 0;
+        else {
+            const char *me = getprogname();
+            f = (me && !strcmp(me, "WindowServer")) ? 1 : 0;
+        }
+    }
+    return f;
+}
 void nvmtl_hz_shadow(int on) { t_hz.shadow = on; }
 
 static void nvmtl_clear_colour(VkClearColorValue *cv, uint32_t fmt, const float c[4]);
@@ -210,11 +226,18 @@ static hz_ent hz_key_buffer(const nvk_buffer *b, uint32_t w)
     if (b->placed) { const size_t len = b->alloc > b->size ? b->alloc : b->size; e.lo = b->moff; e.hi = b->moff + (len ? len : 1); }
     return e;
 }
-// An image: its recorded range when it was placed (hz_len), else its whole memory. No memory (imported): anything.
+// An image: canonical IOSurfaceID key when backed by an IOSurface (so distinct VkDeviceMemory imports of the same
+// IOSurface always alias in the hazard table), else its recorded range when placed (hz_len), else its whole memory.
 static hz_ent hz_key_image(const nvk_image *im, uint32_t w)
 {
     hz_ent e = hz_wild(w);
-    if (!im || !im->mem) return e;
+    if (!im) return e;
+    if (im->hz_surf_id) {
+        e.mem = (void *)(((uintptr_t)im->hz_surf_id << 4) | 1u);
+        e.src = HZS_TEX;
+        return e;
+    }
+    if (!im->mem) return e;
     e.mem = im->mem; e.src = HZS_TEX;
     if (im->hz_len) { e.lo = im->hz_off; e.hi = im->hz_off + im->hz_len; }
     return e;
@@ -531,7 +554,8 @@ void nvmtl_hz_use_heap(nvk_cmdbuf *c, int tracked, void *mem, size_t size, int l
 {
     if (hzm() <= 0) return;
     const int all = nvmtl_hz_heaps_all();
-    if (!tracked && !all) { HZC(HZC_HEAP_UNTRACKED); return; }
+    const int track_ut = nvmtl_hz_track_untracked_res();
+    if (!tracked && !all && !track_ut) { HZC(HZC_HEAP_UNTRACKED); return; }
     if (tracked) HZC(HZC_HEAP_TRACKED);
     if (all || legacy || !mem) { HZC(HZC_HEAP_ALL); hz_declare(c, hz_wild(0), HZS_HEAP); return; }
     hz_ent e = { mem, 0, size ? size : UINT64_MAX, 0, HZS_HEAP, 0 };
@@ -669,10 +693,13 @@ static void nvmtl_hz_forget(VkCommandBuffer cb) { if (atomic_load_explicit(&g_hz
 
 // The image has no access recorded since the last full barrier and nothing unknown happened: a layout change on it
 // orders nothing, so its barrier needs no source access (no wait on NVK; layouts are not acted on there).
+// Never strip srcAccessMask on an untracked image (hz_ut == 2): untracked images are omitted from hz_state, so
+// hz_hits returning 0 does not prove no earlier encoder touched it.
 static VkAccessFlags nvmtl_hz_clean_src(nvk_cmdbuf *c, const nvk_image *img, VkAccessFlags srcA)
 {
     const int m = hzm();
     if (m <= 0 || !srcA || !c || !c->cb) return srcA;
+    if (img && img->hz_ut == 2) return srcA;
     hz_state *s = hz_get(c->cb, 0);
     if (!s || s->all || s->in_pass) return srcA;
     const hz_ent e = hz_key_image(img, 1);

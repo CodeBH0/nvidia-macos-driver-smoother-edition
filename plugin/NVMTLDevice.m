@@ -1756,7 +1756,7 @@ static __attribute__((noinline)) int nvmtl_ic_get_ex(IOSurfaceRef surf, size_t n
                                         out, sizeof *out, img_out, sizeof *img_out, got_img, seed, tag_ok, &mon_raw);
     if (hit && mon_out && mon_raw) *mon_out = (__bridge id)mon_raw;
     os_unfair_lock_unlock(&g_ic_lock);
-    if (hit) { atomic_fetch_add(&gProbeIcHit2, 1); return 0; }
+    if (hit) { if (*got_img) { img_out->hz_ut = 0; img_out->hz_surf_id = 0; } atomic_fetch_add(&gProbeIcHit2, 1); return 0; }
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     uint64_t next_exp = atomic_load_explicit(&g_ic_next_expire, memory_order_relaxed);
     if (now >= next_exp && atomic_compare_exchange_strong(&g_ic_next_expire, &next_exp, now + 250000000ull))
@@ -1927,7 +1927,7 @@ extern _Atomic uint64_t gProbeTexWrap, gProbeViewHit, gProbeImports, gProbeIcHit
                                    (d.usage & MTLTextureUsageRenderTarget) != 0)) {
         nvlog("newTextureWithDescriptor:iosurface:plane: image create FAILED (%zux%zu)", w, h); return nil; }
     t->_q = nvmtl_device_queue();
-    t->_surf = surf; if (surf) { CFRetain(surf); t->_surfOwned = YES; t->_clientWritten = nvmtl_busy_foreign(surf, plane) != 0; }
+    t->_surf = surf; if (surf) { CFRetain(surf); t->_surfOwned = YES; t->_clientWritten = nvmtl_busy_foreign(surf, plane) != 0; t->_i.hz_surf_id = (uint32_t)IOSurfaceGetID(surf); }
     t->_plane = plane;
     t->_fmt = d.pixelFormat;
     t->_stex = t->_i.storage == 1;

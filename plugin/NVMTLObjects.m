@@ -4076,7 +4076,7 @@ unsigned nvmtl_apps1_resolve_miss, nvmtl_apps1_resolve_extra, nvmtl_apps1_ds_res
 @interface NVMTLRenderCommandEncoder () { @public BOOL _hzFull; uint32_t _hzAttSkip; } @end   // NVMTL_HAZARD: keeps render passes; untracked attachments
 // Metal does not order an untracked resource between encoders (nvmtl_hazard.h); NVMTL_HAZARD_HEAPS=all tracks everything.
 static int nvmtl_hz_untracked_res(id r) {
-    return nvmtl_hz_mode() > 0 && !nvmtl_hz_heaps_all() && [r respondsToSelector:@selector(hazardTrackingMode)] &&
+    return nvmtl_hz_mode() > 0 && !nvmtl_hz_track_untracked_res() && [r respondsToSelector:@selector(hazardTrackingMode)] &&
            [(id<MTLResource>)r hazardTrackingMode] == MTLHazardTrackingModeUntracked;
 }
 // The same from the ivars, for the per-bind paths (no message sends): what -hazardTrackingMode returns. The answer is
@@ -4087,7 +4087,7 @@ static inline int nvmtl_hz_untracked_buf(NVMTLBuffer *b) {
     const uint8_t v = b->_b.hz_ut;
     if (__builtin_expect(v != 0, 1)) return v == 2;
     if (nvmtl_hz_mode() <= 0) return 0;
-    const uint8_t n = !nvmtl_hz_heaps_all() && nvmtl_res_hazard(b->_heap ? b->_heap : b->_subHeap, b->_ropt) == MTLHazardTrackingModeUntracked ? 2 : 1;
+    const uint8_t n = !nvmtl_hz_track_untracked_res() && nvmtl_res_hazard(b->_heap ? b->_heap : b->_subHeap, b->_ropt) == MTLHazardTrackingModeUntracked ? 2 : 1;
     b->_b.hz_ut = n; return n == 2;
 }
 static inline int nvmtl_hz_untracked_tex(NVMTLTexture *t) {
@@ -4096,74 +4096,119 @@ static inline int nvmtl_hz_untracked_tex(NVMTLTexture *t) {
     const uint8_t v = r->_i.hz_ut;
     if (__builtin_expect(v != 0, 1)) return v == 2;
     if (nvmtl_hz_mode() <= 0) return 0;
-    const uint8_t n = !nvmtl_hz_heaps_all() && nvmtl_res_hazard(r->_heap ? r->_heap : r->_subHeap, r->_ropt) == MTLHazardTrackingModeUntracked ? 2 : 1;
+    const uint8_t n = !nvmtl_hz_track_untracked_res() && nvmtl_res_hazard(r->_heap ? r->_heap : r->_subHeap, r->_ropt) == MTLHazardTrackingModeUntracked ? 2 : 1;
     r->_i.hz_ut = n; return n == 2;
 }
 // Hazard model inputs (nvmtl_hazard.h): which buffer slots and storage textures a function writes, from the translator's
 // reflection. A buffer is a write unless the reflection proves it read-only; a slot with no reflection entry is a read
 // (only fixed-function vertex fetch reaches it). An unknown binding kind is a write of both. A function with no
 // reflection writes everything. Argument-buffer contents are declared by useResource:usage:.
-typedef struct { uint32_t buf; uint64_t tex[2]; } nvmtl_hz_writes;
-static const nvmtl_hz_writes kNVMTLHzAll = { 0xffffffffu, { ~0ull, ~0ull } };
+typedef struct { uint32_t buf; uint64_t tex[2]; uint64_t rtex[2]; uint8_t rtex_ok; } nvmtl_hz_writes;
+static const nvmtl_hz_writes kNVMTLHzAll = { 0xffffffffu, { ~0ull, ~0ull }, { ~0ull, ~0ull }, 0 };
 static nvmtl_hz_writes nvmtl_hz_fn_writes(id f) {
     if (![f isKindOfClass:[NVMTLFunction class]]) return kNVMTLHzAll;
     NVMTLFunction *fn = (NVMTLFunction *)f;
     static char kKey;
     NSData *cached = objc_getAssociatedObject(fn, &kKey);
-    nvmtl_hz_writes w = { 0, { 0, 0 } };
+    nvmtl_hz_writes w = { 0, { 0, 0 }, { 0, 0 }, 1 };
     if (cached.length == sizeof w) { memcpy(&w, cached.bytes, sizeof w); return w; }
     NSArray *bindings = nvmtl_function_reflection(fn)[@"bindings"];
     if (![bindings isKindOfClass:[NSArray class]]) w = kNVMTLHzAll;
-    else for (NSDictionary *b in bindings) {
-        if (![b isKindOfClass:[NSDictionary class]] || ![b[@"metal_index"] isKindOfClass:[NSNumber class]]) continue;
-        NSString *kind = [b[@"kind"] isKindOfClass:[NSString class]] ? b[@"kind"] : @"", *access = b[@"access"];
-        const NSUInteger i = [b[@"metal_index"] unsignedLongValue];
-        const BOOL ro = [access isKindOfClass:[NSString class]] &&
-            ([access isEqualToString:@"ReadOnly"] || [access isEqualToString:@"Unused"] || [access isEqualToString:@"Sampled"]);
-        if ([kind isEqualToString:@"Sampler"] || [kind isEqualToString:@"StaticSampler"] || [kind hasPrefix:@"Embedded"]) continue;
-        const BOOL buf = [kind isEqualToString:@"Buffer"];
-        const BOOL tex = [kind isEqualToString:@"Texture"] || [kind isEqualToString:@"TextureArray"] || [kind isEqualToString:@"StorageImage"];
-        if (ro && !(tex && [kind isEqualToString:@"StorageImage"])) continue;
-        if ((buf || !tex) && i < 32) w.buf |= 1u << i;
-        if ((tex || !buf) && i < 128) w.tex[i >> 6] |= 1ull << (i & 63);
+    else {
+        if (fn->_embedded.count) w.rtex_ok = 0;
+        for (NSDictionary *b in bindings) {
+            if (![b isKindOfClass:[NSDictionary class]] || ![b[@"metal_index"] isKindOfClass:[NSNumber class]]) continue;
+            NSString *kind = [b[@"kind"] isKindOfClass:[NSString class]] ? b[@"kind"] : @"", *access = b[@"access"];
+            const NSUInteger i = [b[@"metal_index"] unsignedLongValue];
+            const BOOL unused = [access isKindOfClass:[NSString class]] && [access isEqualToString:@"Unused"];
+            const BOOL ro = [access isKindOfClass:[NSString class]] &&
+                ([access isEqualToString:@"ReadOnly"] || unused || [access isEqualToString:@"Sampled"]);
+            if ([kind isEqualToString:@"Sampler"] || [kind isEqualToString:@"StaticSampler"]) continue;
+            if ([kind hasPrefix:@"Embedded"]) { w.rtex_ok = 0; continue; }
+            const BOOL buf = [kind isEqualToString:@"Buffer"];
+            const BOOL tex = [kind isEqualToString:@"Texture"] || [kind isEqualToString:@"TextureArray"] || [kind isEqualToString:@"StorageImage"];
+            if (!buf && !tex) w.rtex_ok = 0;
+            if (tex && !unused) {
+                if ([kind isEqualToString:@"TextureArray"]) {
+                    NSNumber *al = b[@"array_length"];
+                    if (![al isKindOfClass:[NSNumber class]]) al = b[@"count"];
+                    NSUInteger n = [al isKindOfClass:[NSNumber class]] ? al.unsignedLongValue : 0;
+                    if (n > 0 && i + n <= 128) {
+                        for (NSUInteger k = i; k < i + n; k++) w.rtex[k >> 6] |= 1ull << (k & 63);
+                    } else w.rtex_ok = 0;
+                } else if (i < 128) {
+                    w.rtex[i >> 6] |= 1ull << (i & 63);
+                } else {
+                    w.rtex_ok = 0;
+                }
+            }
+            if (ro && !(tex && [kind isEqualToString:@"StorageImage"])) continue;
+            if ((buf || !tex) && i < 32) w.buf |= 1u << i;
+            if ((tex || !buf) && i < 128) w.tex[i >> 6] |= 1ull << (i & 63);
+        }
     }
     objc_setAssociatedObject(fn, &kKey, [NSData dataWithBytes:&w length:sizeof w], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return w;
+}
+static inline void nvmtl_hz_build_tmask(uint64_t dst[4], uint8_t *dst_ok, const uint64_t spirv_mask[4],
+                                        uint32_t spirv_ok, uint8_t heap_set, const uint64_t rtex[2], uint8_t rtex_ok) {
+    memset(dst, 0, 4 * sizeof *dst);
+    if (!heap_set) {
+        *dst_ok = spirv_ok ? 1 : 0;
+        if (*dst_ok) memcpy(dst, spirv_mask, 4 * sizeof *dst);
+        return;
+    }
+    // Bindless-all shader uses set 2 for sampled textures, so spirv_mask has bits 32..159 = 0!
+    // Populate bits 32..159 from Metal reflection (NVMTL_NBUF = 32), or fall back to collecting all bound textures.
+    if (!rtex_ok) { *dst_ok = 0; return; }
+    if (spirv_ok) memcpy(dst, spirv_mask, 4 * sizeof *dst);
+    dst[0] |= (rtex[0] << 32);
+    dst[1] |= (rtex[0] >> 32) | (rtex[1] << 32);
+    dst[2] |= (rtex[1] >> 32);
+    *dst_ok = 1;
 }
 static void nvmtl_hz_render_writes(NVMTLCommandBuffer *cb, NVMTLRenderPipelineState *p) {
     nvk_cmdbuf *c = &cb->_c;
     if (!__atomic_load_n(&p->_hzReady, __ATOMIC_ACQUIRE)) {   // once per pipeline; two threads computing it agree
         MTLRenderPipelineDescriptor *d = [p->_descriptor isKindOfClass:[MTLRenderPipelineDescriptor class]] ? p->_descriptor : nil;
-        const nvmtl_hz_writes none = { 0, { 0, 0 } };
+        const nvmtl_hz_writes none = { 0, { 0, 0 }, { 0, 0 }, 1 };
         const nvmtl_hz_writes v = d ? nvmtl_hz_fn_writes(d.vertexFunction) : kNVMTLHzAll;
         const nvmtl_hz_writes f = !d ? kNVMTLHzAll : d.fragmentFunction ? nvmtl_hz_fn_writes(d.fragmentFunction) : none;
         p->_hzBuf[0] = v.buf; p->_hzBuf[1] = f.buf; memcpy(p->_hzTex[0], v.tex, sizeof v.tex); memcpy(p->_hzTex[1], f.tex, sizeof f.tex);
+        nvmtl_hz_build_tmask(p->_hzTmask[0], &p->_hzTmaskOk[0], p->_p.gmask[0], p->_p.gmask_ok, p->_p.hz_heap_set[0], v.rtex, v.rtex_ok);
+        nvmtl_hz_build_tmask(p->_hzTmask[1], &p->_hzTmaskOk[1], p->_p.gmask[1], p->_p.gmask_ok, p->_p.hz_heap_set[1], f.rtex, f.rtex_ok);
         __atomic_store_n(&p->_hzReady, 1, __ATOMIC_RELEASE);
     }
     // a full rescan only when what the pipeline writes or samples differs from the last one's (pipelines switch per draw)
-    const uint8_t ok = p->_p.gmask_ok ? 1 : 0;
     if (c->hz_bufw[0] == p->_hzBuf[0] && c->hz_bufw[1] == p->_hzBuf[1] && !memcmp(c->hz_texw, p->_hzTex, sizeof c->hz_texw) &&
-        c->hz_tmask_ok[0] == ok && c->hz_tmask_ok[1] == ok && (!ok || !memcmp(c->hz_tmask, p->_p.gmask, sizeof c->hz_tmask))) return;
+        c->hz_tmask_ok[0] == p->_hzTmaskOk[0] && c->hz_tmask_ok[1] == p->_hzTmaskOk[1] &&
+        (!p->_hzTmaskOk[0] || !memcmp(c->hz_tmask[0], p->_hzTmask[0], sizeof c->hz_tmask[0])) &&
+        (!p->_hzTmaskOk[1] || !memcmp(c->hz_tmask[1], p->_hzTmask[1], sizeof c->hz_tmask[1]))) return;
     c->hz_bufw[0] = p->_hzBuf[0]; c->hz_bufw[1] = p->_hzBuf[1];
     memcpy(c->hz_texw, p->_hzTex, sizeof c->hz_texw);
-    c->hz_tmask_ok[0] = c->hz_tmask_ok[1] = ok;
-    if (ok) memcpy(c->hz_tmask, p->_p.gmask, sizeof c->hz_tmask);
+    c->hz_tmask_ok[0] = p->_hzTmaskOk[0]; c->hz_tmask_ok[1] = p->_hzTmaskOk[1];
+    if (p->_hzTmaskOk[0]) memcpy(c->hz_tmask[0], p->_hzTmask[0], sizeof c->hz_tmask[0]);
+    if (p->_hzTmaskOk[1]) memcpy(c->hz_tmask[1], p->_hzTmask[1], sizeof c->hz_tmask[1]);
     c->hz_wm_dirty = 1;
 }
 static void nvmtl_hz_compute_writes(NVMTLCommandBuffer *cb, NVMTLComputePipelineState *ps) {
     nvk_cmdbuf *c = &cb->_c;
     nvmtl_hz_writes w = kNVMTLHzAll;
+    uint8_t tok = 0; uint64_t tm[4] = { 0, 0, 0, 0 };
     if (ps) {
         if (!__atomic_load_n(&ps->_hzReady, __ATOMIC_ACQUIRE)) {
             const nvmtl_hz_writes f = nvmtl_hz_fn_writes(ps->_function);
-            ps->_hzBuf = f.buf; memcpy(ps->_hzTex, f.tex, sizeof f.tex); __atomic_store_n(&ps->_hzReady, 1, __ATOMIC_RELEASE);
+            ps->_hzBuf = f.buf; memcpy(ps->_hzTex, f.tex, sizeof f.tex);
+            nvmtl_hz_build_tmask(ps->_hzTmask, &ps->_hzTmaskOk, ps->_p.bmask, ps->_p.bmask_ok, ps->_p.hz_heap_set[0], f.rtex, f.rtex_ok);
+            __atomic_store_n(&ps->_hzReady, 1, __ATOMIC_RELEASE);
         }
         w.buf = ps->_hzBuf; memcpy(w.tex, ps->_hzTex, sizeof w.tex);
+        tok = ps->_hzTmaskOk; memcpy(tm, ps->_hzTmask, sizeof tm);
     }
     c->hz_bufw[0] = w.buf; c->hz_bufw[1] = 0;
     memcpy(c->hz_texw[0], w.tex, sizeof w.tex); memset(c->hz_texw[1], 0, sizeof c->hz_texw[1]);
-    c->hz_tmask_ok[0] = ps && ps->_p.bmask_ok ? 1 : 0; c->hz_tmask_ok[1] = 0;
-    if (c->hz_tmask_ok[0]) memcpy(c->hz_tmask[0], ps->_p.bmask, sizeof c->hz_tmask[0]);
+    c->hz_tmask_ok[0] = tok; c->hz_tmask_ok[1] = 0;
+    if (tok) memcpy(c->hz_tmask[0], tm, sizeof c->hz_tmask[0]);
     c->hz_wm_dirty = 1;
 }
 static void nvmtl_hz_use(NVMTLCommandBuffer *cb, id r, MTLResourceUsage u) {
@@ -4177,11 +4222,14 @@ static void nvmtl_hz_use(NVMTLCommandBuffer *cb, id r, MTLResourceUsage u) {
 static void nvmtl_hz_blit_close(nvk_cmdbuf **c) { if (*c) nvmtl_hz_blit_end(*c); }
 static nvk_cmdbuf *nvmtl_hz_blit_open(NVMTLCommandBuffer *cb, id src, id dst) {
     if (nvmtl_hz_mode() <= 0 || !cb) return NULL;
+    // Never strip pre-barriers when either operand is untracked (untracked resources are absent from hz_state,
+    // so skipping their key would falsely report no conflict and drop the blit's own pre-barriers).
+    if ((src && nvmtl_hz_untracked_res(src)) || (dst && nvmtl_hz_untracked_res(dst))) return NULL;
     nvk_cmdbuf *c = &cb->_c;
     if (!nvmtl_hz_blit_begin(c)) return NULL;
     for (int k = 0; k < 2; k++) {
         id r = k ? dst : src;
-        if (!r || nvmtl_hz_untracked_res(r)) continue;
+        if (!r) continue;
         if ([r isKindOfClass:[NVMTLBuffer class]]) nvmtl_hz_blit_key(c, &((NVMTLBuffer *)r)->_b, NULL, k);
         else if ([r isKindOfClass:[NVMTLTexture class]]) nvmtl_hz_blit_key(c, NULL, [(NVMTLTexture *)r nvi], k);
         else nvmtl_hz_blit_key(c, NULL, NULL, k);
@@ -4213,7 +4261,7 @@ static nvk_cmdbuf *nvmtl_hz_blit_open(NVMTLCommandBuffer *cb, id src, id dst) {
     if (cr) { static _Atomic unsigned said; if (atomic_fetch_add(&said, 1) < 4) nvlog("encoder: a fetch copy failed - the draw is skipped"); return NO; }
     return YES;
 }
-- (void)nvmtlHzRestart:(BOOL)forceFull {
+- (void)nvmtlHzRestart:(BOOL)forceFull fullBarrier:(BOOL)fullBarrier {
     if (forceFull) _hzFull = YES;
     if (!_begun) return;
     uint32_t keep = 0;
@@ -4224,9 +4272,12 @@ static nvk_cmdbuf *nvmtl_hz_blit_open(NVMTLCommandBuffer *cb, id src, id dst) {
     [self nvmtlCloseVisibility];
     nvmtl_vk_cmd_end_render(&_cb->_c);
     _begun = NO; _pass.load = (_pass.load & ~NVMTL_DISCARD_ALL) | keep; _load = (_load & ~NVMTL_DISCARD_ALL) | keep; _visPending = visibility;
-    nvmtl_vk_barrier_site(NVMTL_BARS_HAZARD_RESTART); nvmtl_hz_restart_barrier(&_cb->_c, forceFull ? 1 : 0);
+    nvmtl_vk_barrier_site(NVMTL_BARS_HAZARD_RESTART); nvmtl_hz_restart_barrier(&_cb->_c, (forceFull || fullBarrier) ? 1 : 0);
     NVMTLRenderPipelineState *p = _ps;
     if (p) [self setRenderPipelineState:p];
+}
+- (void)nvmtlHzRestart:(BOOL)forceFull {
+    [self nvmtlHzRestart:forceFull fullBarrier:forceFull];
 }
 // An indirect, patch or ICB draw, or a framebuffer-fetch pipeline: not checked by the model, so the pass is ordered by a
 // render pass's own dependencies from here on.
@@ -4328,6 +4379,7 @@ static void nvmtl_tile_ignored(const char *what) { static _Atomic unsigned n; if
         BOOL visibility = _visActive || _visPending;
         [self nvmtlCloseVisibility];
         nvmtl_vk_cmd_end_render(&_cb->_c);
+        nvmtl_hz_encoder_end(&_cb->_c);
         _begun = NO; _visPending = visibility;
     } else if (nvmtl_vk_pass_kind(&_pass) == 2) {   // no draw yet: the pass's clears have to happen before the tile function reads the attachments
         if (nvmtl_vk_cmd_empty_pass(&_cb->_c, &_pass)) nvlog("dispatchThreadsPerTile: the pass's clears FAILED");
@@ -4656,6 +4708,13 @@ static NSData *nvmtl_px_combo_intern(uint16_t vmask, const void *const v[16], ui
         const char *why = _ampWhy ?: nvmtl_mv_draw_refusal(_ps->_p.view_mask, _ampCount ? _ampCount : 1u);
         if (why) { static int said; if (said++ < 16) nvlog("encoder: amplified draw REFUSED (pipeline views 0x%x, encoder count %u): %s", _ps->_p.view_mask, _ampCount, why); return NO; }
     }
+    if (_psFnFor != _ps) {
+        _psFnFor = _ps;
+        _psVF = (NVMTLFunction *)_ps->_descriptor.vertexFunction;
+        _psFF = (NVMTLFunction *)_ps->_descriptor.fragmentFunction;
+    }
+    nvmtl_bind_embedded(_cb, NVMTL_SET_VERTEX,   _psVF, _vbufAt, _vbufOff);
+    nvmtl_bind_embedded(_cb, NVMTL_SET_FRAGMENT, _psFF, _fbufAt, _fbufOff);
     if (_cb->_c.hz_draw_due || _cb->_c.hz_wm_dirty) {   // hazard model: only a draw with something new is checked
       const int hzr = nvmtl_hz_draw(&_cb->_c);   // 1: restart behind a barrier; 2: a restart storm, keep a render pass
       if (hzr == 1) [self nvmtlHzRestart:NO]; else if (hzr == 2) [self nvmtlHzRestart:YES];
@@ -4671,13 +4730,6 @@ static NSData *nvmtl_px_combo_intern(uint16_t vmask, const void *const v[16], ui
     }
     if (selected->_p.fetch_copy && _begun && ![self nvmtlFetchCopy:&selected->_p]) return NO;
     nvmtl_vk_cmd_bind_pipeline(&_cb->_c, &selected->_p);
-    if (_psFnFor != _ps) {
-        _psFnFor = _ps;
-        _psVF = (NVMTLFunction *)_ps->_descriptor.vertexFunction;
-        _psFF = (NVMTLFunction *)_ps->_descriptor.fragmentFunction;
-    }
-    nvmtl_bind_embedded(_cb, NVMTL_SET_VERTEX,   _psVF, _vbufAt, _vbufOff);
-    nvmtl_bind_embedded(_cb, NVMTL_SET_FRAGMENT, _psFF, _fbufAt, _fbufOff);
     nvmtl_vk_cmd_bind_set(&_cb->_c, &selected->_p);
     return YES;
 }
@@ -4974,6 +5026,7 @@ static inline int nvmtl_colour_twin_needed(__unsafe_unretained NVMTLRenderPipeli
         BOOL visibility = _visActive || _visPending;
         [self nvmtlCloseVisibility];
         nvmtl_vk_cmd_end_render(&_cb->_c);
+        nvmtl_hz_encoder_end(&_cb->_c);
         _begun = NO; _pass.load = (_pass.load & ~NVMTL_DISCARD_ALL) | keep; _load = (_load & ~NVMTL_DISCARD_ALL) | keep; _visPending = visibility;
         static _Atomic unsigned long long transitions; const unsigned long long k = atomic_fetch_add(&transitions, 1) + 1;
         if (!(k & (k - 1))) nvlog("encoder: pipeline attachment transition #%llu preserves load mask 0x%x (pass %u colour, depth %u, %u samples -> pipeline %s / %s)",
@@ -5413,6 +5466,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         BOOL visibility = _visActive || _visPending;
         [self nvmtlCloseVisibility];
         nvmtl_vk_cmd_end_render(&_cb->_c);
+        nvmtl_hz_encoder_end(&_cb->_c);
         _begun = NO; _pass.load = (_pass.load & ~NVMTL_DISCARD_ALL) | keep; _load = (_load & ~NVMTL_DISCARD_ALL) | keep; _visPending = visibility;
     }
     for (NSUInteger k = 0; k < cands.count; k++) {
@@ -5519,6 +5573,7 @@ static NVMTLBuffer *nvmtl_icb_scratch(uint32_t slots) {
         BOOL visibility = _visActive || _visPending;
         [self nvmtlCloseVisibility];
         nvmtl_vk_cmd_end_render(&_cb->_c);
+        nvmtl_hz_encoder_end(&_cb->_c);
         _begun = NO; _pass.load = (_pass.load & ~NVMTL_DISCARD_ALL) | keep; _load = (_load & ~NVMTL_DISCARD_ALL) | keep; _visPending = visibility;
     }
     if (nvmtl_vk_cmd_icb_mask(&_cb->_c, &sc->_b, &rb->_b, ioff, slots, NVMTL_ICB_ZERO_DRAW)) { nvlog("executeCommandsInBuffer:indirectBuffer: the range pass FAILED - nothing runs"); return; }
@@ -5711,13 +5766,19 @@ static NVMTLBuffer *nvmtl_icb_scratch(uint32_t slots) {
 - (void)textureBarrier { nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_tex_barrier(&_cb->_c); }
 - (void)updateFence:(id<MTLFence>)f afterStages:(MTLRenderStages)st {}
 - (void)waitForFence:(id<MTLFence>)f beforeStages:(MTLRenderStages)st {
-    // in a pass begun without a barrier the wait must order what came before the pass: restart it behind one
-    if (nvmtl_hz_mode() == 1 && _cb->_c.hz_dyn) { [self nvmtlHzRestart:NO]; return; }
+    // in a pass begun without a barrier the wait must order what came before the pass: restart it behind a real full barrier
+    if (nvmtl_hz_mode() == 1 && _cb->_c.hz_dyn) { [self nvmtlHzRestart:NO fullBarrier:YES]; return; }
     if (nvmtl_hz_mode() == 2) nvmtl_hz_force_full(&_cb->_c, 1);
     nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier(&_cb->_c);
 }
-- (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b { nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier(&_cb->_c); }
-- (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b { nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier(&_cb->_c); }
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b {
+    if (nvmtl_hz_mode() == 1 && _cb->_c.hz_dyn) { [self nvmtlHzRestart:NO fullBarrier:YES]; return; }
+    nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier(&_cb->_c);
+}
+- (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b {
+    if (nvmtl_hz_mode() == 1 && _cb->_c.hz_dyn) { [self nvmtlHzRestart:NO fullBarrier:YES]; return; }
+    nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier(&_cb->_c);
+}
 - (void)drawPrimitives:(MTLPrimitiveType)type indirectBuffer:(id<MTLBuffer>)buf indirectBufferOffset:(NSUInteger)off {
     NVMTLBuffer *nb = (NVMTLBuffer *)buf;
     if (!nb) { nvlog("drawPrimitives:indirectBuffer: nil"); return; }
@@ -6132,7 +6193,7 @@ static int nvmtl_heap_unpark(NVMTLHeap *h, const uint32_t *key, nvk_image *out, 
     for (uint32_t k = h->_npk; k-- > 0; ) {
         nvmtl_park_t *p = &h->_pk[k];
         if (memcmp(p->key, key, sizeof p->key) || nvmtl_heap_take_at_locked(h, p->off, p->len)) continue;
-        *out = p->img; *off = p->off; *len = p->len; nvmtl_vk_image_recycled(out);
+        *out = p->img; out->hz_ut = 0; out->hz_surf_id = 0; *off = p->off; *len = p->len; nvmtl_vk_image_recycled(out);
         memmove(p, p + 1, (size_t)(h->_npk - k - 1) * sizeof *p); h->_npk--; got = 0; break;
     }
     os_unfair_lock_unlock(&h->_fl);
