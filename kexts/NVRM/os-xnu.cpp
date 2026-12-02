@@ -21,8 +21,24 @@ extern "C" bool nv_xnu_chat(void);   // os-xnu2.cpp
 
 #define NV_XNU_TRC do { static bool _t = false; if (!_t) { _t = true; kprintf("NVRM-xnu: >%s\n", __func__); } } while (0)
 
-static inline void nvx_memset(void *d, int c, size_t n) { __asm__ __volatile__("rep stosb" : "+D"(d), "+c"(n) : "a"(c) : "memory"); }
-static inline void nvx_memcpy(void *d, const void *s, size_t n) { __asm__ __volatile__("rep movsb" : "+D"(d), "+S"(s), "+c"(n) : : "memory"); }
+static inline void nvx_memset(void *d, int c, size_t n)
+{
+    uint8_t *b = (uint8_t *)d;
+    const uint64_t fill = (uint64_t)(uint8_t)c * 0x0101010101010101ULL;
+    size_t q = n >> 3;
+    if (q) __asm__ __volatile__("rep stosq" : "+D"(b), "+c"(q) : "a"(fill) : "memory");
+    size_t r = n & 7;
+    if (r) __asm__ __volatile__("rep stosb" : "+D"(b), "+c"(r) : "a"((uint8_t)c) : "memory");
+}
+static inline void nvx_memcpy(void *d, const void *s, size_t n)
+{
+    uint8_t *dst = (uint8_t *)d;
+    const uint8_t *src = (const uint8_t *)s;
+    size_t q = n >> 3;
+    if (q) __asm__ __volatile__("rep movsq" : "+D"(dst), "+S"(src), "+c"(q) : : "memory");
+    size_t r = n & 7;
+    if (r) __asm__ __volatile__("rep movsb" : "+D"(dst), "+S"(src), "+c"(r) : : "memory");
+}
 
 extern "C" {
 

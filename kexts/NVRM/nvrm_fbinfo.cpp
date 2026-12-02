@@ -38,7 +38,13 @@ enum {
 };
 
 static inline void fbiZero(void *p, unsigned long n)
-{ volatile unsigned char *b = (volatile unsigned char *)p; while (n--) *b++ = 0; }
+{
+    unsigned char *b = (unsigned char *)p;
+    size_t q = (size_t)(n >> 3);
+    if (q) __asm__ __volatile__("rep stosq" : "+D"(b), "+c"(q) : "a"(0ULL) : "memory");
+    size_t r = (size_t)(n & 7);
+    if (r) __asm__ __volatile__("rep stosb" : "+D"(b), "+c"(r) : "a"((unsigned char)0) : "memory");
+}
 
 struct FbiAttachIds { NvU32 gpuIds[kMaxAttachedGpus]; NvU32 failedId; };
 

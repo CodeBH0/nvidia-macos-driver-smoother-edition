@@ -86,7 +86,28 @@ public:
     bool held() const { return got; }
 };
 static const unsigned kModeChangeGateMs = 20000;
-static NVRMAllocationTable<struct NvKmsKapiMemory, 4096> gAllocations;
+static IOLock *gVramLock = nullptr;
+static IOLock *vramLock()
+{
+    IOLock *l = __atomic_load_n(&gVramLock, __ATOMIC_ACQUIRE);
+    if (!l) {
+        IOLock *fresh = IOLockAlloc();
+        if (fresh && !OSCompareAndSwapPtr(nullptr, fresh, (void *volatile *)&gVramLock)) IOLockFree(fresh);
+        l = __atomic_load_n(&gVramLock, __ATOMIC_ACQUIRE);
+    }
+    return l;
+}
+// Dedicated lock for VRAM allocation/pool/gAllocations (never contends with display flip/cursor/hotplug startLock).
+// Lock order whenever nested: startLock() BEFORE vramLock(). vramGrant/vramRelease never acquire startLock().
+class NVRMVramGate {
+    IOLock *lock;
+public:
+    NVRMVramGate() : lock(vramLock()) { if (lock) IOLockLock(lock); }
+    ~NVRMVramGate() { if (lock) IOLockUnlock(lock); }
+    bool valid() const { return lock != nullptr; }
+    void release() { if (lock) { IOLockUnlock(lock); lock = nullptr; } }
+};
+static NVRMAllocationTable<struct NvKmsKapiMemory, 8192> gAllocations;
 // The bundled NVKMS headers emit conversion warnings; keep them scoped to these external declarations.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wsign-conversion"
@@ -155,11 +176,25 @@ extern "C" kern_return_t _start(kmod_info_t *ki, void *d); extern "C" kern_retur
 extern "C" { KMOD_EXPLICIT_DECL(com.nullmoth.NVRMFB, "0.1", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d)  { return KERN_SUCCESS; }
-static inline void nvu_zero(void *p, size_t n) { __asm__ __volatile__("rep stosb" : "+D"(p), "+c"(n) : "a"(0) : "memory"); }
-static inline void nvu_copy(void *d, const void *s, size_t n) { __asm__ __volatile__("rep movsb" : "+D"(d), "+S"(s), "+c"(n) : : "memory"); }
-// Clears freshly granted VRAM through its BAR1 mapping. Byte stores are the slow case there: on an RTX 3070 Laptop a byte-wise clear of an
-// 8 MB grant took ~180 ms with WindowServer waiting on it; 8-byte stores do the same job with 8x fewer PCIe writes (~20 ms).
-static inline void nvu_zero_wide(void *p, size_t n) { size_t q = n >> 3; __asm__ __volatile__("rep stosq" : "+D"(p), "+c"(q) : "a"(0ull) : "memory"); nvu_zero(p, n & 7); }
+static inline void nvu_zero(void *p, size_t n)
+{
+    uint8_t *b = (uint8_t *)p;
+    size_t q = n >> 3;
+    if (q) __asm__ __volatile__("rep stosq" : "+D"(b), "+c"(q) : "a"(0ull) : "memory");
+    size_t r = n & 7;
+    if (r) __asm__ __volatile__("rep stosb" : "+D"(b), "+c"(r) : "a"(0) : "memory");
+}
+static inline void nvu_copy(void *d, const void *s, size_t n)
+{
+    uint8_t *dst = (uint8_t *)d;
+    const uint8_t *src = (const uint8_t *)s;
+    size_t q = n >> 3;
+    if (q) __asm__ __volatile__("rep movsq" : "+D"(dst), "+S"(src), "+c"(q) : : "memory");
+    size_t r = n & 7;
+    if (r) __asm__ __volatile__("rep movsb" : "+D"(dst), "+S"(src), "+c"(r) : : "memory");
+}
+// Clears freshly granted VRAM through its BAR1 mapping using 8-byte stores.
+static inline void nvu_zero_wide(void *p, size_t n) { nvu_zero(p, n); }
 #define FBTRACE(buf) do { trace(buf); } while (0)
 #define FBSEL(a) char _s[5] = { (char)((a) >> 24), (char)((a) >> 16), (char)((a) >> 8), (char)(a), 0 }
 #define FBLOG(fmt, ...) do { IOLog("NVRM-fb: " fmt "\n", ##__VA_ARGS__); kprintf("NVRM-fb: " fmt "\n", ##__VA_ARGS__); \
@@ -766,7 +801,9 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     struct NvKmsKapiSurface *fFrontSurf = nullptr;
     static inline volatile SInt32 sFlipLatched[8] = {};
     bool flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, unsigned h, unsigned pitch, int *rcOut, bool pure = false, UInt64 cookie = 0);
-    bool fSubmissionSeen = false, fSubmissionFaulted = false;
+    bool fSubmissionSeen = false, fSubmissionFaulted = false, fLastFlipVerified = false;
+    struct NvKmsKapiRequestedModeSetConfig *fFlipCfg = nullptr, *fCurCfg = nullptr;
+    struct NvKmsKapiModeSetReplyConfig *fFlipRep = nullptr, *fCurRep = nullptr;
     // When the tracked flip was committed, so a flip still pending can be told late (another period will do) from
     // stuck (kFlipStuckUs since its submit, the head is faulted).
     uint64_t fFlipSubmitAbs = 0;
@@ -2003,6 +2040,7 @@ void NVRMNVDAFramebuffer::surroundCheck()
 // still be retraining. Transient disconnects during this window are deferred and re-checked once after the grace expires
 // so a sleeping/retraining panel is not torn down (losing AppleBacklightDisplay or resetting external refresh rate).
 static volatile uint64_t gGpuResumeGraceUntil = 0;
+static int gHotplugFast = 1;
 void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
 {
     NVRMNVDAFramebuffer *me = gFB;
@@ -2011,9 +2049,24 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
     if (!me->fKms->getDisplays(me->fDev, &n, NULL)) return;
     if (n > sizeof handles / sizeof handles[0]) n = sizeof handles / sizeof handles[0];
     if (n && !me->fKms->getDisplays(me->fDev, &n, handles)) return;
+    // Probe dynamic display info (DP AUX / EDID / I2C) OUTSIDE global startLock() so periodic nvfbhotplugpoll
+    // never freezes DisplayPipe flips or cursor updates.
+    struct NvKmsKapiDynamicDisplayParams *ddArr = nullptr;
+    bool dynOkArr[NVKMS_KAPI_MAX_CONNECTORS * 2] = {};
+    if (gHotplugFast && n > 0) {
+        ddArr = (struct NvKmsKapiDynamicDisplayParams *)IOMalloc((size_t)n * sizeof(*ddArr));
+        if (ddArr) {
+            for (NvU32 i = 0; i < n; i++) {
+                nvu_zero(&ddArr[i], sizeof(ddArr[i]));
+                ddArr[i].handle = handles[i];
+                dynOkArr[i] = nvrmDynamicDisplayInfo(me->fKms, me->fDev, &ddArr[i]);
+            }
+        }
+    }
     struct NvKmsKapiDynamicDisplayParams *dd = (struct NvKmsKapiDynamicDisplayParams *)IOMalloc(sizeof *dd);
-    if (!dd) return;
+    if (!dd) { if (ddArr) IOFree(ddArr, (size_t)n * sizeof(*ddArr)); return; }
     int added = 0;
+    bool anyChanged = false;
     const uint64_t graceUntil = __atomic_load_n(&gGpuResumeGraceUntil, __ATOMIC_ACQUIRE);
     const bool inResumeGrace = graceUntil && mach_absolute_time() < graceUntil;
     bool deferredDisconnect = false;
@@ -2024,49 +2077,52 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
     for (NvU32 i = 0; i < n; i++) {
         bool known = false; int kdpy = -1;
         for (int k = 0; k < gNDpy; k++) if (gDpy[k].handle == handles[i]) { known = true; kdpy = k; break; }
-        nvu_zero(dd, sizeof *dd); dd->handle = handles[i];
-        bool dynOk = nvrmDynamicDisplayInfo(me->fKms, me->fDev, dd);
+        struct NvKmsKapiDynamicDisplayParams *curDd = dd;
+        bool dynOk = false;
+        if (ddArr) {
+            curDd = &ddArr[i];
+            dynOk = dynOkArr[i];
+        } else {
+            nvu_zero(dd, sizeof *dd); dd->handle = handles[i];
+            dynOk = nvrmDynamicDisplayInfo(me->fKms, me->fDev, dd);
+        }
         if (known) {
-            // 1401/driver issue #110: switching the monitor to another input and back left it with no picture. The link
-            // drops, the head stops scanning out, and this path skipped every display it already knew. A known display
-            // that was seen disconnected and is connected again gets its head lit with the same full mode set the
-            // display-wake path uses (reflip). Only on that transition, so other display events cause no modeset.
             if (!dynOk) continue;
-            if (!dd->connected && inResumeGrace) {
+            if (!curDd->connected && inResumeGrace) {
                 deferredDisconnect = true;
                 FBLOG("hot-plug: display 0x%x disconnected during post-resume grace - deferring recheck", handles[i]);
                 continue;
             }
-            gDpy[kdpy].connected = dd->connected ? NV_TRUE : NV_FALSE;
+            if ((bool)gDpy[kdpy].connected != (bool)curDd->connected) anyChanged = true;
+            gDpy[kdpy].connected = curDd->connected ? NV_TRUE : NV_FALSE;
             bool audioTypeChanged = false;
-            if (dd->connected && kdpy >= 0) {
+            if (curDd->connected && kdpy >= 0) {
                 NvU32 connectorType = gDpy[kdpy].internal ? 0 :
                     nvrmQueryHdaConnectorType(me->fKms, me->fDev, gDpy[kdpy].connector);
                 audioTypeChanged = connectorType != gDpy[kdpy].hdaConnectorType;
+                if (audioTypeChanged) anyChanged = true;
                 gDpy[kdpy].hdaConnectorType = connectorType;
             }
-            // NVKMS names a display by its connector, so a DIFFERENT monitor plugged into the same port comes back as
-            // the same handle. Its EDID is what tells them apart: the old EDID stayed published, and macOS kept the
-            // previous monitor's name, size and modes (a new monitor still listed as the one it replaced).
             bool swapped = false;
-            if (dd->connected && kdpy >= 0 && dd->edid.bufferSize >= 128) {
-                const NvU32 sz = dd->edid.bufferSize > sizeof gDpy[kdpy].edid ? (NvU32)sizeof gDpy[kdpy].edid : dd->edid.bufferSize;
-                if (sz != gDpy[kdpy].edidSize || memcmp(gDpy[kdpy].edid, dd->edid.buffer, sz) != 0) {
-                    nvu_copy(gDpy[kdpy].edid, dd->edid.buffer, sz); gDpy[kdpy].edidSize = sz;
-                    swapped = true;
+            if (curDd->connected && kdpy >= 0 && curDd->edid.bufferSize >= 128) {
+                const NvU32 sz = curDd->edid.bufferSize > sizeof gDpy[kdpy].edid ? (NvU32)sizeof gDpy[kdpy].edid : curDd->edid.bufferSize;
+                if (sz != gDpy[kdpy].edidSize || memcmp(gDpy[kdpy].edid, curDd->edid.buffer, sz) != 0) {
+                    nvu_copy(gDpy[kdpy].edid, curDd->edid.buffer, sz); gDpy[kdpy].edidSize = sz;
+                    swapped = true; anyChanged = true;
                     FBLOG("hot-plug: display 0x%x has a different monitor now (EDID %u B, maker %02x%02x product %02x%02x)",
-                          handles[i], (unsigned)sz, dd->edid.buffer[8], dd->edid.buffer[9], dd->edid.buffer[11], dd->edid.buffer[10]);
+                          handles[i], (unsigned)sz, curDd->edid.buffer[8], curDd->edid.buffer[9], curDd->edid.buffer[11], curDd->edid.buffer[10]);
                 }
             }
             for (unsigned f = 0; f < sizeof gFBs / sizeof gFBs[0]; f++) {
                 NVRMNVDAFramebuffer *fb = gFBs[f];
                 if (!fb || fb->fDisplay != handles[i]) continue;
-                if (!dd->connected) {
+                if (!curDd->connected) {
                     if (!fb->fDpyLost) {
                         FBLOG("hot-plug: display 0x%x went away (fb %u)", handles[i], fb->fIndex);
                         fb->fDpyLost = true;
                         fb->fEdidSize = 0;
                         fb->clearDisplayAudioProperties();
+                        anyChanged = true;
                         if (nnotify < sizeof notify / sizeof notify[0]) { fb->retain(); notify[nnotify++] = fb; }
                     }
                 } else if (fb->fDpyLost || swapped) {
@@ -2074,11 +2130,12 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
                         const struct nvrm_dpy_rec *r = &gDpy[kdpy];
                         fb->takeEdid(r->edid, r->edidSize);
                         fb->fDpyLost = false;
-                        fb->fRelightAudioValid = dd->edid.bufferSize >= 128;
+                        fb->fRelightAudioValid = curDd->edid.bufferSize >= 128;
                         fb->fBlackLutDeadline = 0;
                         clock_interval_to_deadline(15000, kMillisecondScale, &fb->fBlackLutDeadline);
                     }
                     if (swapped) fb->fEdidSwapped = true;
+                    anyChanged = true;
                     if (nrelight < sizeof relight / sizeof relight[0]) {
                         fb->retain(); relight[nrelight++] = fb;
                     }
@@ -2086,19 +2143,19 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
             }
             continue;
         }
-        if (!dynOk || !dd->connected) continue;
+        if (!dynOk || !curDd->connected) continue;
         struct NvKmsKapiStaticDisplayInfo si = {};
         if (!me->fKms->getStaticDisplayInfo(me->fDev, handles[i], &si)) continue;
         if (gNDpy >= (int)(sizeof gDpy / sizeof gDpy[0])) break;
         struct nvrm_dpy_rec *r = &gDpy[gNDpy];
-        r->connected = dd->connected ? NV_TRUE : NV_FALSE; r->mst = si.isDpMST; r->vrr = dd->vrrSupported;
+        r->connected = curDd->connected ? NV_TRUE : NV_FALSE; r->mst = si.isDpMST; r->vrr = curDd->vrrSupported;
             r->handle = handles[i]; r->connector = si.connectorHandle; r->headMask = si.headMask; r->internal = si.internal;
         r->hdaConnectorType = si.internal ? 0 : nvrmQueryHdaConnectorType(me->fKms, me->fDev, si.connectorHandle);
-        r->edidSize = dd->edid.bufferSize > sizeof r->edid ? (NvU32)sizeof r->edid : dd->edid.bufferSize;
-        nvu_copy(r->edid, dd->edid.buffer, r->edidSize);
+        r->edidSize = curDd->edid.bufferSize > sizeof r->edid ? (NvU32)sizeof r->edid : curDd->edid.bufferSize;
+        nvu_copy(r->edid, curDd->edid.buffer, r->edidSize);
         FBLOG("hot-plug: display 0x%x connector 0x%x headMask 0x%x connected after boot -> index %d",
               handles[i], (unsigned)si.connectorHandle, (unsigned)si.headMask, gNDpy);
-        gNDpy++; added++;
+        gNDpy++; added++; anyChanged = true;
     }
     for (int k = 0; k < gNDpy; k++) {
         bool listed = false;
@@ -2112,6 +2169,7 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
             continue;
         }
         gDpy[k].connected = false;
+        anyChanged = true;
         for (unsigned f = 0; f < sizeof gFBs / sizeof gFBs[0]; f++) {
             NVRMNVDAFramebuffer *fb = gFBs[f];
             if (!fb || fb->fDisplay != gDpy[k].handle || fb->fDpyLost) continue;
@@ -2123,10 +2181,13 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
             if (nnotify < sizeof notify / sizeof notify[0]) { fb->retain(); notify[nnotify++] = fb; }
         }
     }
-    for (unsigned i = 0; i < sizeof gFBs / sizeof gFBs[0]; ++i)
-        if (gFBs[i] && !gFBs[i]->fDpyLost) gFBs[i]->publishDisplayAudioProperties();
+    if (!gHotplugFast || added > 0 || anyChanged) {
+        for (unsigned i = 0; i < sizeof gFBs / sizeof gFBs[0]; ++i)
+            if (gFBs[i] && !gFBs[i]->fDpyLost) gFBs[i]->publishDisplayAudioProperties();
+    }
     if (sl) IORecursiveLockUnlock(sl);
     IOFree(dd, sizeof *dd);
+    if (ddArr) IOFree(ddArr, (size_t)n * sizeof(*ddArr));
     if (deferredDisconnect && gHotplug) {
         uint64_t margin = 0, recheck = graceUntil;
         clock_interval_to_absolutetime_interval(200, kMillisecondScale, &margin);
@@ -2248,13 +2309,17 @@ void NVRMNVDAFramebuffer::flipWake(unsigned head)
     IOLockWakeup(lk, (event_t)&sFlipWakeEv[head], false);
     IOLockUnlock(lk);
 }
+static int gFlipFast = 1;
 bool NVRMNVDAFramebuffer::waitFlipDone(uint64_t limitUs)
 {
     if (!sFlipWaitLock) { IOLock *l = IOLockAlloc(); if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&sFlipWaitLock)) IOLockFree(l); }
     IOLock *lk = __atomic_load_n(&sFlipWaitLock, __ATOMIC_ACQUIRE);
     const unsigned h = fHead < 8 ? fHead : 0;
     const bool dropGate = (fHead < 8 && __atomic_load_n(&sFlipDropHead[fHead], __ATOMIC_ACQUIRE) && sFlipGateUnlock && sFlipGateRelock);
+    const bool fastDrop = gFlipFast && dropGate;
     uint64_t end = 0; clock_interval_to_deadline(limitUs > 0xffffffffull ? 0xffffffffu : (uint32_t)limitUs, kMicrosecondScale, &end);
+    if (fastDrop) sFlipGateUnlock();
+    bool done = false;
     for (;;) {
         uint32_t gen = 0;
         if (lk) {
@@ -2263,13 +2328,13 @@ bool NVRMNVDAFramebuffer::waitFlipDone(uint64_t limitUs)
             IOLockUnlock(lk);
         }
         NvBool pending = NV_TRUE;
-        if (!fKms->getFlipPendingStatus(fDev, fHead, NVKMS_KAPI_LAYER_PRIMARY_IDX, &pending)) return false;
-        if (!pending) return true;
+        if (!fKms->getFlipPendingStatus(fDev, fHead, NVKMS_KAPI_LAYER_PRIMARY_IDX, &pending)) { done = false; break; }
+        if (!pending) { done = true; break; }
         uint64_t now = mach_absolute_time();
-        if (now >= end) return false;
-        uint64_t next = 0; clock_interval_to_deadline(250, kMicrosecondScale, &next);
+        if (now >= end) { done = false; break; }
+        uint64_t next = 0; clock_interval_to_deadline(fastDrop ? 1000u : 250u, kMicrosecondScale, &next);
         if (next > end) next = end;
-        if (dropGate) sFlipGateUnlock();
+        if (!fastDrop && dropGate) sFlipGateUnlock();
         if (!lk) {
             IOSleep(1);
         } else {
@@ -2278,8 +2343,10 @@ bool NVRMNVDAFramebuffer::waitFlipDone(uint64_t limitUs)
                 IOLockSleepDeadline(lk, (event_t)&sFlipWakeEv[h], next, THREAD_UNINT);
             IOLockUnlock(lk);
         }
-        if (dropGate) sFlipGateRelock();
+        if (!fastDrop && dropGate) sFlipGateRelock();
     }
+    if (fastDrop) sFlipGateRelock();
+    return done;
 }
 // Flip completion-wait controls, surfaced through the debug.nvrmfb_flip_latch* sysctls registered
 // below. gFlipLatch gates the wait (default 1; 0 is a debug bypass that lets a surface retire before
@@ -2422,7 +2489,7 @@ NvBool NVRMNVDAFramebuffer::submitConfig(struct NvKmsKapiRequestedModeSetConfig 
         const NvBool ok = fKms->applyModeSetConfig(fDev, cfg, rep, NV_TRUE);
         return ok && rep->flipResult == NV_KMS_FLIP_RESULT_SUCCESS;
     }
-    if (fSubmissionSeen) {
+    if (fSubmissionSeen && !(gFlipFast && fLastFlipVerified)) {
         // Initial console acceptance is asynchronous. A still-pending prior flip gets the same one-period wait as a
         // newly committed flip. On the frame path a flip that is merely late costs this present (IN_PROGRESS: the
         // caller keeps the frame on the panel and the next one follows); a mode set waits on until the stuck limit.
@@ -2440,17 +2507,11 @@ NvBool NVRMNVDAFramebuffer::submitConfig(struct NvKmsKapiRequestedModeSetConfig 
     }
     const bool tracked = cfg->headRequestedConfig[fHead].modeSetConfig.bActive &&
         cfg->headRequestedConfig[fHead].layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX].config.surface;
+    fLastFlipVerified = false;
     const uint64_t submit0 = mach_absolute_time();
     const NvBool accepted = fKms->applyModeSetConfig(fDev, cfg, rep, NV_TRUE);
     if (!accepted || rep->flipResult != NV_KMS_FLIP_RESULT_SUCCESS) {
-        // A rejected request queued nothing (INVALID_PARAMS fails validation, IN_PROGRESS refuses before queuing), so
-        // no surface is in flight and this call alone fails. Latching here turned one refused 8x8 cursor image at
-        // login into no zero-copy flips and no mode or refresh changes on every head until reboot.
-        // KAPI resets and advances the layer's completion-notifier slot before it submits (its own comment: "What if
-        // commit fail?"), so after a rejection the current slot is one NVKMS will never write and reads NOT_BEGUN
-        // forever. The previous flip was already proven complete above (or nothing was tracked), so forget it here;
-        // the next accepted flip gets a fresh slot that NVKMS does write. A cursor-only request never advanced it.
-        if (!cursorOnly) fSubmissionSeen = false;
+        if (!cursorOnly) { fSubmissionSeen = false; fLastFlipVerified = false; }
         // Per head, first 8 then every 64th: the old global cap of 8 was used up by the login cursor rejections,
         // so later rejections (e.g. after a refresh change on the other head) left no trace.
         if (++fRejected <= 8 || (fRejected % 64) == 0) {
@@ -2496,6 +2557,7 @@ NvBool NVRMNVDAFramebuffer::submitConfig(struct NvKmsKapiRequestedModeSetConfig 
     OSIncrementAtomic((volatile SInt32 *)&gFlipLatchWaits);
     const uint64_t latch0 = mach_absolute_time();
     if (waitFlipDone(flipWaitUs())) {
+        fLastFlipVerified = true;
         uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - latch0, &ns);
         const int us = (int)(ns / 1000);
         if (us > gFlipLatchMaxUs) gFlipLatchMaxUs = us;
@@ -2503,17 +2565,12 @@ NvBool NVRMNVDAFramebuffer::submitConfig(struct NvKmsKapiRequestedModeSetConfig 
         return NV_TRUE;
     }
     OSIncrementAtomic((volatile SInt32 *)&gFlipLatchTimeouts);
-    // Past one period the flip is late, not lost, and the wait goes on: until it lands the panel may still scan the
-    // surface it replaces, and the caller completes the transaction (WindowServer then reuses that surface) as soon as
-    // this returns. On the frame path the caller is the accelerator's swap worker, which WindowServer does not wait on
-    // past its own one-period bound. Past the stuck limit both the old front and the submitted surface stay alive until
-    // a proven recovery or reboot.
     if (frame && (++fLatchLateLogs <= 8 || (fLatchLateLogs % 64) == 0))
         FBLOG("flip on head %u not on the panel within %llu us (#%u) - waiting for it to land",
               fHead, (unsigned long long)flipWaitUs(), fLatchLateLogs);
     for (;;) {
         if (waitFlipDone(flipWaitUs())) {
-            // a late flip is reported with the whole wait it took, not the period it first missed
+            fLastFlipVerified = true;
             uint64_t late = 0; absolutetime_to_nanoseconds(mach_absolute_time() - latch0, &late);
             if (frame && presentStatsNote(fHead, flipWaitUs(), true, true, false, (uint32_t)(late / 1000))) PRESENT_STATS_LOG();
             return NV_TRUE;
@@ -2821,24 +2878,20 @@ bool NVRMNVDAFramebuffer::cursorApply(bool imageChanged)
 {
     NVRMDisplayGate gate; if (!gate.valid()) return false;
     if (!fKms || !fDev || !fCurSurf || !fModeSet) return false;
-    struct NvKmsKapiRequestedModeSetConfig *cfg =
-        (struct NvKmsKapiRequestedModeSetConfig *)IOMalloc(sizeof *cfg);
-    struct NvKmsKapiModeSetReplyConfig *rep =
-        (struct NvKmsKapiModeSetReplyConfig *)IOMalloc(sizeof *rep);
-    if (!cfg || !rep) { if (cfg) IOFree(cfg, sizeof *cfg); if (rep) IOFree(rep, sizeof *rep); return false; }
+    bool tempAlloc = false;
+    struct NvKmsKapiRequestedModeSetConfig *cfg = fCurCfg;
+    struct NvKmsKapiModeSetReplyConfig *rep = fCurRep;
+    if (!cfg || !rep) {
+        cfg = (struct NvKmsKapiRequestedModeSetConfig *)IOMalloc(sizeof *cfg);
+        rep = (struct NvKmsKapiModeSetReplyConfig *)IOMalloc(sizeof *rep);
+        if (!cfg || !rep) { if (cfg) IOFree(cfg, sizeof *cfg); if (rep) IOFree(rep, sizeof *rep); return false; }
+        tempAlloc = true;
+    }
     nvu_zero(cfg, sizeof *cfg); nvu_zero(rep, sizeof *rep);
     cfg->headsMask = 1u << fHead;
     cfg->headRequestedConfig[fHead].modeSetConfig.bActive = NV_TRUE;
     cfg->headRequestedConfig[fHead].modeSetConfig.numDisplays = 1;
     cfg->headRequestedConfig[fHead].modeSetConfig.displays[0] = fDisplay;
-    // Cursor only. This used to name the primary surface too (fFrontSurf, read here without the zero-copy flip path's
-    // ordering), so every cursor move was also a primary flip: paced to vsync, and when a zero-copy flip latched a newer
-    // frame between that read and this commit, the older frame went back on the panel until the next flip - the flash
-    // users saw on mouse movement once zero-copy scan-out starts, gone with -nvrmnoflip. (Same finding as PR #40.)
-    // The surface only when a new image arrived or whether one shows changes; a move sends the position alone. NVKMS
-    // moves the cursor at once through its immediate channel (nvEvoMoveCursorInternal), while naming the surface
-    // reprograms it through the core channel, an update that latches at the next vblank and holds back the compositor's
-    // flips while the mouse moves.
     struct NvKmsKapiCursorRequestedConfig *cr = &cfg->headRequestedConfig[fHead].cursorRequestedConfig;
     SInt32 x, y; bool visible;
     {
@@ -2862,12 +2915,12 @@ bool NVRMNVDAFramebuffer::cursorApply(bool imageChanged)
         fCurShownKnown = ok && rep->flipResult == NV_KMS_FLIP_RESULT_SUCCESS;
         fCurShown = want;
     }
-    if (fCurApplies < 3 || (fCurApplies % 1000) == 0)
+    if (fCurApplies < 3 || (fbVerbose() && (fCurApplies % 1000) == 0))
         FBLOG("cursor apply %u: ok %u rc %d at %d,%d visible %u",
               fCurApplies, (unsigned)ok, fCurRc, (int)x, (int)y, (unsigned)visible);
     fCurApplies++;
     bool success = ok && rep->flipResult == NV_KMS_FLIP_RESULT_SUCCESS;
-    IOFree(cfg, sizeof *cfg); IOFree(rep, sizeof *rep);
+    if (tempAlloc) { IOFree(cfg, sizeof *cfg); IOFree(rep, sizeof *rep); }
     return success;
 }
 static bool nvrmPackCursor(UInt32 *dst, unsigned dim, const UInt32 *src,
@@ -2890,31 +2943,34 @@ static bool nvrmPackCursor(UInt32 *dst, unsigned dim, const UInt32 *src,
 IOReturn NVRMNVDAFramebuffer::setCursorImage(void *cursorImage)
 {
     if (!fCurKva || !fCurSurf) return kIOReturnUnsupported;
-    NVRMDisplayGate gate; if (!gate.valid()) return kIOReturnUnsupported;
-    return setCursorImageLocked(cursorImage);
-}
-IOReturn NVRMNVDAFramebuffer::setCursorImageLocked(void *cursorImage)
-{
-    size_t bytes = (size_t)fCurDim * fCurDim * sizeof(UInt32);
+    const unsigned dim = fCurDim;
+    const UInt32 transform = fCurTransform;
+    size_t bytes = (size_t)dim * dim * sizeof(UInt32);
     UInt32 *staging = (UInt32 *)IOMalloc(bytes);
-    if (!staging) return kIOReturnNoMemory;
+    UInt32 *packedBuf = (UInt32 *)IOMalloc(bytes);
+    if (!staging || !packedBuf) {
+        if (staging) IOFree(staging, bytes);
+        if (packedBuf) IOFree(packedBuf, bytes);
+        return kIOReturnNoMemory;
+    }
     nvu_zero(staging, bytes);
     IOHardwareCursorDescriptor d; nvu_zero(&d, sizeof d);
     d.majorVersion = kHardwareCursorDescriptorMajorVersion;
     d.minorVersion = kHardwareCursorDescriptorMinorVersion;
-    d.width = fCurDim; d.height = fCurDim;
+    d.width = dim; d.height = dim;
     d.bitDepth = 32;
     d.supportedSpecialEncodings = kTransparentEncodedPixel;
     IOHardwareCursorInfo ci; nvu_zero(&ci, sizeof ci);
     ci.majorVersion = kHardwareCursorInfoMajorVersion;
     ci.minorVersion = kHardwareCursorInfoMinorVersion;
     ci.hardwareCursorData = (UInt8 *)staging;
+    // Convert and pack in RAM OUTSIDE global startLock() so cursor icon changes never stall flips.
     bool converted = convertCursorImage(cursorImage, &d, &ci);
     UInt32 w = ci.cursorWidth, h = ci.cursorHeight; const UInt32 *img = staging; UInt32 *turned = nullptr;
     SInt32 hx = (SInt32)ci.cursorHotSpotX, hy = (SInt32)ci.cursorHotSpotY, thx = hx, thy = hy;
-    if (converted && fCurTransform && w && h && (UInt64)w * h * sizeof(UInt32) <= bytes) {
-        const bool swap = (fCurTransform & kIOScaleSwapAxes) != 0;
-        const bool ix = (fCurTransform & kIOScaleInvertX) != 0, iy = (fCurTransform & kIOScaleInvertY) != 0;
+    if (converted && transform && w && h && (UInt64)w * h * sizeof(UInt32) <= bytes) {
+        const bool swap = (transform & kIOScaleSwapAxes) != 0;
+        const bool ix = (transform & kIOScaleInvertX) != 0, iy = (transform & kIOScaleInvertY) != 0;
         const UInt32 dw = swap ? h : w, dh = swap ? w : h;
         turned = (UInt32 *)IOMalloc(bytes);
         if (turned) {
@@ -2929,11 +2985,17 @@ IOReturn NVRMNVDAFramebuffer::setCursorImageLocked(void *cursorImage)
             img = turned; w = dw; h = dh;
         }
     }
-    bool packed = converted && nvrmPackCursor((UInt32 *)fCurKva, fCurDim, img, w, h);
-    if (packed) { fCurHotX = hx; fCurHotY = hy; fCurTurnedHotX = thx; fCurTurnedHotY = thy; }
+    bool packed = converted && nvrmPackCursor(packedBuf, dim, img, w, h);
     if (turned) IOFree(turned, bytes);
     IOFree(staging, bytes);
+
+    NVRMDisplayGate gate;
+    if (!gate.valid() || !fCurKva || !fCurSurf || fCurDim != dim) {
+        IOFree(packedBuf, bytes);
+        return kIOReturnUnsupported;
+    }
     if (!packed) {
+        IOFree(packedBuf, bytes);
         bool hadImage = fCurHaveImage;
         fCurHaveImage = false;
         if (hadImage) cursorApply();
@@ -2941,7 +3003,10 @@ IOReturn NVRMNVDAFramebuffer::setCursorImageLocked(void *cursorImage)
         if (++refused <= 4) FBLOG("cursor conversion declined %u (discovery or unsupported image)", refused);
         return kIOReturnUnsupported;
     }
+    nvu_copy(fCurKva, packedBuf, bytes);
+    IOFree(packedBuf, bytes);
     __asm__ __volatile__("sfence" ::: "memory");
+    fCurHotX = hx; fCurHotY = hy; fCurTurnedHotX = thx; fCurTurnedHotY = thy;
     fCurHaveImage = true;
     static unsigned images;
     if (++images <= 4) FBLOG("K8 cursor image %u: %ux%u hot %u,%u plane %u",
@@ -2949,6 +3014,10 @@ IOReturn NVRMNVDAFramebuffer::setCursorImageLocked(void *cursorImage)
         (unsigned)ci.cursorHotSpotX, (unsigned)ci.cursorHotSpotY, fCurDim);
     if (!cursorApply(true)) { fCurHaveImage = false; cursorApply(); return kIOReturnUnsupported; }
     return kIOReturnSuccess;
+}
+IOReturn NVRMNVDAFramebuffer::setCursorImageLocked(void *cursorImage)
+{
+    return setCursorImage(cursorImage);
 }
 IOReturn NVRMNVDAFramebuffer::setCursorState(SInt32 x, SInt32 y, bool visible)
 {
@@ -3263,6 +3332,10 @@ bool NVRMNVDAFramebuffer::start(IOService *provider)
     if (!fFlipCacheLock) return false;
     fHeadFlipLock = IORecursiveLockAlloc();
     if (!fHeadFlipLock) return false;
+    fFlipCfg = (struct NvKmsKapiRequestedModeSetConfig *)IOMalloc(sizeof *fFlipCfg);
+    fFlipRep = (struct NvKmsKapiModeSetReplyConfig *)IOMalloc(sizeof *fFlipRep);
+    fCurCfg  = (struct NvKmsKapiRequestedModeSetConfig *)IOMalloc(sizeof *fCurCfg);
+    fCurRep  = (struct NvKmsKapiModeSetReplyConfig *)IOMalloc(sizeof *fCurRep);
     sFlipGateUnlock = nvrmFlipGateUnlockFn;
     sFlipGateRelock = nvrmFlipGateRelockFn;
     struct NVRMDisplayPointers displayPtrs = {};
@@ -3439,7 +3512,7 @@ void NVRMNVDAFramebuffer::stop(IOService *provider)
         if (sl) IORecursiveLockLock(sl);
         bool mine = gFBs[fIndex] == this;
         if (mine) gFBs[fIndex] = nullptr;
-        vramPoolDrain(fKms, fDev);
+        { NVRMVramGate vgate; if (vgate.valid()) vramPoolDrain(fKms, fDev); }
         if (sl) IORecursiveLockUnlock(sl);
         if (mine) release();
     }
@@ -3535,6 +3608,10 @@ void NVRMNVDAFramebuffer::free()
     if (fFlipCacheLock) { IOSimpleLockFree(fFlipCacheLock); fFlipCacheLock = nullptr; }
     if (fHeadFlipLock) { IORecursiveLockFree(fHeadFlipLock); fHeadFlipLock = nullptr; }
     if (fCurStateLock) { IOSimpleLockFree(fCurStateLock); fCurStateLock = nullptr; }
+    if (fFlipCfg) { IOFree(fFlipCfg, sizeof *fFlipCfg); fFlipCfg = nullptr; }
+    if (fFlipRep) { IOFree(fFlipRep, sizeof *fFlipRep); fFlipRep = nullptr; }
+    if (fCurCfg)  { IOFree(fCurCfg,  sizeof *fCurCfg);  fCurCfg  = nullptr; }
+    if (fCurRep)  { IOFree(fCurRep,  sizeof *fCurRep);  fCurRep  = nullptr; }
     fConsKva = nullptr; OSSafeReleaseNULL(fConsMap); OSSafeReleaseNULL(fConsMem);
     OSSafeReleaseNULL(fPxMap);
     super::free();
@@ -4742,10 +4819,10 @@ SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_mapped_bytes,  CTLFLAG_RD | CTLFLAG_LO
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_display_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gVramDisplayBytes, "scanout+cursor the framebuffer itself maps into BAR1");
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vram_display_aware, CTLFLAG_RW | CTLFLAG_LOCKED, &gVramDisplayAware, 0, "1 = the accel budget reserves the BAR1 the display holds; 0 = the old fixed fraction");
 
-#define NVRM_VRAM_POOL_MAX_SLOTS 64
-#define NVRM_VRAM_POOL_MAX_BYTES (128ull * 1024ull * 1024ull)
-#define NVRM_VRAM_POOL_MAX_ENTRY (16ull * 1024ull * 1024ull)
-#define NVRM_VRAM_POOL_COOLDOWN_NS (20ull * 1000ull * 1000ull)
+#define NVRM_VRAM_POOL_MAX_SLOTS 512
+#define NVRM_VRAM_POOL_MAX_BYTES_LARGE (512ull * 1024ull * 1024ull)
+#define NVRM_VRAM_POOL_MAX_BYTES_SMALL (128ull * 1024ull * 1024ull)
+#define NVRM_VRAM_POOL_MAX_ENTRY (32ull * 1024ull * 1024ull)
 struct NVRMVramPoolEntry {
     struct NvKmsKapiDevice *dev;
     struct NvKmsKapiMemory *mem;
@@ -4757,10 +4834,42 @@ struct NVRMVramPoolEntry {
 static NVRMVramPoolEntry gVramPool[NVRM_VRAM_POOL_MAX_SLOTS];
 static int gVramPoolN = 0;
 static int gVramPoolOn = 1;
-static uint64_t gVramPoolCooldownAbs = 0;
+static int gVramPoolClassOn = 1;
+static int gVramPoolCooldownMs = 2;
+// 0 = legacy (CPU BAR1 zero on hits+misses + MMIO readback per miss)
+// 1 = fast-safe (boot-once MMIO readback + zero misses only, skip redundant pool-hit BAR1 zeroing)
+// 2 = zero-skip (boot-once MMIO readback + skip CPU BAR1 zeroing on hits & misses)
+static int gVramZeroMode = 1;
+static volatile SInt32 gBar1LivenessChecked = 0;
 static volatile SInt64 gVramPoolBytes = 0, gVramPoolHits = 0, gVramPoolMisses = 0, gVramPoolDrains = 0, gVramPoolCooldownSkips = 0;
+static inline NvU64 nvrmPoolSizeClass(NvU64 want)
+{
+    if (want <= (64ull << 10)) return 64ull << 10;
+    if (want > NVRM_VRAM_POOL_MAX_ENTRY) return want;
+    // Half-power-of-2 buckets (64K, 128K, 256K, 512K, 768K, 1M, 1.5M, 2M, 3M, 4M, 6M, 8M, 12M, 16M, 24M, 32M):
+    // collapses 256 distinct 64K-aligned sizes into 16 instant-hit buckets with <= 33% internal slack.
+    static const NvU64 kClasses[] = {
+        64ull << 10, 128ull << 10, 256ull << 10, 512ull << 10, 768ull << 10,
+        1ull << 20, 1536ull << 10, 2ull << 20, 3ull << 20, 4ull << 20,
+        6ull << 20, 8ull << 20, 12ull << 20, 16ull << 20, 24ull << 20, 32ull << 20
+    };
+    for (unsigned i = 0; i < sizeof(kClasses) / sizeof(kClasses[0]); i++) {
+        if (want <= kClasses[i]) return kClasses[i];
+    }
+    return want;
+}
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vram_pool, CTLFLAG_RW | CTLFLAG_LOCKED, &gVramPoolOn, 0,
            "1 = recycle recently freed small VRAM blocks without unmapping/freeing through NVKMS");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vram_pool_class, CTLFLAG_RW | CTLFLAG_LOCKED, &gVramPoolClassOn, 0,
+           "1 = bucket large-BAR1 VRAM pool allocations into 16 half-power-of-2 size classes");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vram_pool_cooldown_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &gVramPoolCooldownMs, 0,
+           "cooldown before reusing a pooled VRAM block (ms, default 2)");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vram_zero_mode, CTLFLAG_RW | CTLFLAG_LOCKED, &gVramZeroMode, 0,
+           "0 = zero hits+misses + MMIO probe per miss; 1 = boot-once MMIO probe + skip pool-hit zeroing; 2 = skip all BAR1 zeroing");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_flip_fast, CTLFLAG_RW | CTLFLAG_LOCKED, &gFlipFast, 0,
+           "1 = drop startLock once across waitFlipDone and skip redundant priorFlipState");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_hotplug_fast, CTLFLAG_RW | CTLFLAG_LOCKED, &gHotplugFast, 0,
+           "1 = probe EDID/AUX outside startLock and skip idle audio property churn in hotplugFire");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_pool_hits,   CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gVramPoolHits,   "vramGrant pool hits");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_pool_misses, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gVramPoolMisses, "vramGrant pool misses");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_pool_bytes,  CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gVramPoolBytes,  "bytes parked in the VRAM recycle pool");
@@ -4865,6 +4974,11 @@ static void nvrmfbInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_mapped_bytes); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_budget_bytes);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_display_bytes); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_display_aware);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_pool);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_pool_class);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_pool_cooldown_ms);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_zero_mode);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_flip_fast);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_hotplug_fast);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_pool_hits);   sysctl_register_oid(&sysctl__debug_nvrmfb_vram_pool_misses);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_pool_bytes);  sysctl_register_oid(&sysctl__debug_nvrmfb_vram_pool_drains);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_pool_cooldown_skips);
@@ -4881,19 +4995,23 @@ static void nvrmfbInstallSysctl(void)
 
 bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
 {
-    NVRMDisplayGate gate; if (!gate.valid()) return false;
+    NVRMVramGate gate; if (!gate.valid()) return false;
     nvrmfbInstallSysctl();
     r->phys = 0; r->kva = nullptr; r->handle = nullptr; r->actualSize = 0; r->mappedTotal = 0;
     if (!fKms || !fDev) { FBLOG("nvAllocVram: no NVKMS device yet"); return false; }
     NvU64 want = (r->size + 0xFFFFull) & ~0xFFFFull;
     if (!want) return false;
-    if (fBarLen && fBarLen <= (512ull << 20)) want = nvrmVramSizeClass(want);   // few hole sizes in a small window (see nvrm-vram-class.h)
+    if (fBarLen && fBarLen <= (512ull << 20)) want = nvrmVramSizeClass(want);
+    else if (gVramPoolOn && gVramPoolClassOn && fBarLen > (512ull << 20) && want <= NVRM_VRAM_POOL_MAX_ENTRY) want = nvrmPoolSizeClass(want);
 
     if (!gVramPoolOn && gVramPoolN > 0) vramPoolDrain(fKms, fDev);
     if (gVramPoolOn && fBarLen > (512ull << 20) && want <= NVRM_VRAM_POOL_MAX_ENTRY) {
-        if (!gVramPoolCooldownAbs) nanoseconds_to_absolutetime(NVRM_VRAM_POOL_COOLDOWN_NS, &gVramPoolCooldownAbs);
-        const uint64_t nowAbs = mach_absolute_time();
+        const int cdMs = gVramPoolCooldownMs < 0 ? 0 : gVramPoolCooldownMs;
+        uint64_t cdAbs = 0;
+        if (cdMs > 0) nanoseconds_to_absolutetime((uint64_t)cdMs * 1000000ull, &cdAbs);
+        const uint64_t nowAbs = cdAbs ? mach_absolute_time() : 0;
         int hit = -1;
+        // Search from newest (LIFO) or oldest? Search oldest-first so cooldown passes immediately on older blocks.
         for (int i = 0; i < gVramPoolN; i++) {
             if (gVramPool[i].dev != fDev || gVramPool[i].size != want) continue;
             const NvU64 p = gVramPool[i].phys;
@@ -4901,7 +5019,7 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
                 (fPhys && fSize && p < (fPhys + fSize) && (p + want) > fPhys) ||
                 (fConsPhys && fConsSize && p < (fConsPhys + fConsSize) && (p + want) > fConsPhys);
             if (bad) { vramPoolEvictAt(fKms, i); i--; continue; }
-            if (nowAbs >= gVramPool[i].releasedAbs && (nowAbs - gVramPool[i].releasedAbs) < gVramPoolCooldownAbs) {
+            if (cdAbs && nowAbs >= gVramPool[i].releasedAbs && (nowAbs - gVramPool[i].releasedAbs) < cdAbs) {
                 OSAddAtomic64(1, &gVramPoolCooldownSkips);
                 continue;
             }
@@ -4928,8 +5046,10 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
             OSAddAtomic64(1, &gCntGrant); OSAddAtomic64((SInt64)want, &gCntGrantBytes);
             OSAddAtomic64(1, &gVramPoolHits);
             gate.release();
-            nvu_zero_wide(e.kva, (size_t)want);
-            __asm__ __volatile__("sfence" ::: "memory");
+            if (gVramZeroMode == 0) {
+                nvu_zero_wide(e.kva, (size_t)want);
+                __asm__ __volatile__("sfence" ::: "memory");
+            }
             return true;
         }
         OSAddAtomic64(1, &gVramPoolMisses);
@@ -5085,32 +5205,48 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
         return false;
     }
 
-    gate.release();
-    nvu_zero_wide(kva, (size_t)want);
-    __asm__ __volatile__("sfence" ::: "memory");
-    volatile NvU64 *q = (volatile NvU64 *)kva;
-    q[0] = 0x5A5AA5A5C0FFEE01ull;
-    NvU64 back = q[0];
-    q[0] = 0;
-    NVRMDisplayGate gate2;
-    if (!gate2.valid() || back != 0x5A5AA5A5C0FFEE01ull) {
-        FBLOG("nvAllocVram(%llu): kva %s phys <phys> WROTE 0x5A5AA5A5C0FFEE01 AND READ 0x%llx — "
-              "the aperture is not live; refusing to hand this out",
-              (unsigned long long)want, kva ? "set" : "null", (unsigned long long)back);
-        if (gate2.valid()) {
-            fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, kva);
-            fKms->freeMemory(fDev, mem);
+    const bool needProbe = (gVramZeroMode == 0) || !__atomic_load_n(&gBar1LivenessChecked, __ATOMIC_ACQUIRE);
+    const bool needZero = (gVramZeroMode <= 1);
+    if (needZero || needProbe) {
+        gate.release();
+        if (needZero) {
+            nvu_zero_wide(kva, (size_t)want);
+            __asm__ __volatile__("sfence" ::: "memory");
         }
-        OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
-        return false;
+        NvU64 back = 0x5A5AA5A5C0FFEE01ull;
+        if (needProbe) {
+            volatile NvU64 *q = (volatile NvU64 *)kva;
+            q[0] = 0x5A5AA5A5C0FFEE01ull;
+            back = q[0];
+            q[0] = 0;
+            if (back == 0x5A5AA5A5C0FFEE01ull) __atomic_store_n(&gBar1LivenessChecked, 1, __ATOMIC_RELEASE);
+        }
+        NVRMVramGate gate2;
+        if (!gate2.valid() || back != 0x5A5AA5A5C0FFEE01ull) {
+            FBLOG("nvAllocVram(%llu): kva %s phys <phys> WROTE 0x5A5AA5A5C0FFEE01 AND READ 0x%llx — "
+                  "the aperture is not live; refusing to hand this out",
+                  (unsigned long long)want, kva ? "set" : "null", (unsigned long long)back);
+            if (gate2.valid()) {
+                fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, kva);
+                fKms->freeMemory(fDev, mem);
+            }
+            OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
+            return false;
+        }
+        const UInt64 allocationCookie = gAllocations.insert(mem, want);
+        if (!allocationCookie) {
+            fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, kva);
+            fKms->freeMemory(fDev, mem); OSAddAtomic64(-(SInt64)want, &gVramMappedBytes); return false;
+        }
+        r->allocationCookie = allocationCookie;
+    } else {
+        const UInt64 allocationCookie = gAllocations.insert(mem, want);
+        if (!allocationCookie) {
+            fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, kva);
+            fKms->freeMemory(fDev, mem); OSAddAtomic64(-(SInt64)want, &gVramMappedBytes); return false;
+        }
+        r->allocationCookie = allocationCookie;
     }
-
-    const UInt64 allocationCookie = gAllocations.insert(mem, want);
-    if (!allocationCookie) {
-        fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, kva);
-        fKms->freeMemory(fDev, mem); OSAddAtomic64(-(SInt64)want, &gVramMappedBytes); return false;
-    }
-    r->allocationCookie = allocationCookie;
     r->handle = mem; r->kva = kva; r->phys = (unsigned long long)phys;
     r->actualSize = (unsigned long long)want;
     r->mappedTotal = (unsigned long long)(before + (SInt64)want);
@@ -5125,22 +5261,23 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
 
 bool NVRMNVDAFramebuffer::vramRelease(struct NVRMVramRequest *r)
 {
-    NVRMDisplayGate gate; if (!gate.valid()) return false;
+    NVRMVramGate gate; if (!gate.valid()) return false;
     struct NvKmsKapiMemory *mem = (struct NvKmsKapiMemory *)r->handle;
     if (!mem || !fKms || !fDev) return false;
     if (!gAllocations.remove(mem, r->allocationCookie)) return false;
     if (!gVramPoolOn && gVramPoolN > 0) vramPoolDrain(fKms, fDev);
+    const SInt64 poolMaxBytes = (SInt64)(fBarLen >= (4ull << 30) ? NVRM_VRAM_POOL_MAX_BYTES_LARGE : NVRM_VRAM_POOL_MAX_BYTES_SMALL);
     if (gVramPoolOn && fBarLen > (512ull << 20) && r->kva && r->actualSize > 0 && r->actualSize <= NVRM_VRAM_POOL_MAX_ENTRY && fPhysForVa) {
         const NvU64 p = fPhysForVa(r->kva);
         const bool onScanout = p && fPhys  && fSize     && p < (fPhys + fSize)         && (p + r->actualSize) > fPhys;
         const bool onConsole = p && fConsPhys && fConsSize && p < (fConsPhys + fConsSize) && (p + r->actualSize) > fConsPhys;
         if (p && !onScanout && !onConsole) {
             while (gVramPoolN >= NVRM_VRAM_POOL_MAX_SLOTS ||
-                   (gVramPoolN > 0 && OSAddAtomic64(0, &gVramPoolBytes) + (SInt64)r->actualSize > (SInt64)NVRM_VRAM_POOL_MAX_BYTES)) {
+                   (gVramPoolN > 0 && OSAddAtomic64(0, &gVramPoolBytes) + (SInt64)r->actualSize > poolMaxBytes)) {
                 vramPoolEvictAt(fKms, 0);
             }
             if (gVramPoolN < NVRM_VRAM_POOL_MAX_SLOTS &&
-                OSAddAtomic64(0, &gVramPoolBytes) + (SInt64)r->actualSize <= (SInt64)NVRM_VRAM_POOL_MAX_BYTES) {
+                OSAddAtomic64(0, &gVramPoolBytes) + (SInt64)r->actualSize <= poolMaxBytes) {
                 gVramPool[gVramPoolN++] = { fDev, mem, r->kva, p, (NvU64)r->actualSize, mach_absolute_time() };
                 OSAddAtomic64((SInt64)r->actualSize, &gVramPoolBytes);
                 OSAddAtomic64(1, &gCntRelease); OSAddAtomic64((SInt64)r->actualSize, &gCntReleaseBytes);
@@ -5171,8 +5308,8 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
             __atomic_store_n(&fGpuLost, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&gGpuResumeGraceUntil, 0, __ATOMIC_RELEASE);
             if (gVramPoolN > 0 && fKms && fDev) {
-                NVRMDisplayGate gate;
-                if (gate.valid() && gVramPoolN > 0) vramPoolDrain(fKms, fDev);
+                NVRMVramGate vgate;
+                if (vgate.valid() && gVramPoolN > 0) vramPoolDrain(fKms, fDev);
             }
             FBLOG("GPU going to standby: head %u off with it", fHead);
         } else if (st == 1) {
@@ -5272,7 +5409,8 @@ bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, 
         ~FlipDropScope() { if (h < 8) __atomic_store_n(&sFlipDropHead[h], 0, __ATOMIC_RELEASE); }
     } dropScope(fHead);
     if (mem) {
-        const UInt64 bytes = gAllocations.size(mem, cookie);
+        UInt64 bytes = 0;
+        { NVRMVramGate vgate; if (vgate.valid()) bytes = gAllocations.size(mem, cookie); }
         if (!bytes || !w || !h || w > 65535 || h > 65535 || (UInt64)w * 4 > pitch || (UInt64)pitch * h > bytes) return false;
     }
     if (rcOut) *rcOut = -1;
@@ -5304,9 +5442,14 @@ bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, 
         // Prior accepted submissions complete before returning; no non-front cache entry is in flight.
         unsigned slot = 16;
         for (unsigned i = 0; i < 16; ++i) if (!fFlipCache[i].surf) { slot = i; break; }
-        if (slot == 16) for (unsigned i = 0; i < 16; ++i)
-            if (fFlipCache[i].surf != fFrontSurf &&
-                (fFlipCache[i].epoch != epoch || !gAllocations.size(fFlipCache[i].mem, fFlipCache[i].cookie))) { slot = i; break; }
+        if (slot == 16) {
+            NVRMVramGate vgate;
+            if (vgate.valid()) {
+                for (unsigned i = 0; i < 16; ++i)
+                    if (fFlipCache[i].surf != fFrontSurf &&
+                        (fFlipCache[i].epoch != epoch || !gAllocations.size(fFlipCache[i].mem, fFlipCache[i].cookie))) { slot = i; break; }
+            }
+        }
         if (slot == 16) for (unsigned k = 0; k < 16; ++k) {
             const unsigned i = (fFlipEvict + k) & 15u;
             if (fFlipCache[i].surf != fFrontSurf) { slot = i; fFlipEvict = (i + 1) & 15u; break; }
@@ -5351,25 +5494,25 @@ bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, 
             IOSimpleLockUnlockEnableInterrupt(fFlipCacheLock, state);
         }
     }
-    struct NvKmsKapiRequestedModeSetConfig *cfg =
-        (struct NvKmsKapiRequestedModeSetConfig *)IOMalloc(sizeof *cfg);
-    struct NvKmsKapiModeSetReplyConfig *rep =
-        (struct NvKmsKapiModeSetReplyConfig *)IOMalloc(sizeof *rep);
-    if (!cfg || !rep) { if (cfg) IOFree(cfg, sizeof *cfg); if (rep) IOFree(rep, sizeof *rep); return false; }
+    bool tempAlloc = false;
+    struct NvKmsKapiRequestedModeSetConfig *cfg = fFlipCfg;
+    struct NvKmsKapiModeSetReplyConfig *rep = fFlipRep;
+    if (!cfg || !rep) {
+        cfg = (struct NvKmsKapiRequestedModeSetConfig *)IOMalloc(sizeof *cfg);
+        rep = (struct NvKmsKapiModeSetReplyConfig *)IOMalloc(sizeof *rep);
+        if (!cfg || !rep) { if (cfg) IOFree(cfg, sizeof *cfg); if (rep) IOFree(rep, sizeof *rep); return false; }
+        tempAlloc = true;
+    }
     nvu_zero(cfg, sizeof *cfg); nvu_zero(rep, sizeof *rep);
     cfg->headsMask = 1u << fHead;
     struct NvKmsKapiHeadRequestedConfig *hr = &cfg->headRequestedConfig[fHead];
-    nvrmHeadConfigBaseline(hr);
+    const bool lean = pure && gFlipLean;
+    if (!lean) nvrmHeadConfigBaseline(hr);
     hr->modeSetConfig.bActive = NV_TRUE;
     hr->modeSetConfig.numDisplays = 1;
     hr->modeSetConfig.displays[0] = fDisplay;
     hr->modeSetConfig.mode = fMode;
     if (!pure) hr->flags.activeChanged = hr->flags.displaysChanged = hr->flags.modeChanged = NV_TRUE;
-    const bool lean = pure && gFlipLean;
-    if (lean) {
-        hr->flags.olutFpNormScaleChanged = NV_FALSE;
-        for (unsigned i = 0; i < NVKMS_KAPI_LAYER_MAX; i++) hr->layerRequestedConfig[i].flags.cscChanged = NV_FALSE;
-    }
     struct NvKmsKapiLayerRequestedConfig *lr = &hr->layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX];
     lr->config.surface = surf;
     lr->config.srcWidth = (NvU16)w; lr->config.srcHeight = (NvU16)h;
@@ -5384,15 +5527,13 @@ bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, 
     NvBool ok = submitConfig(cfg, rep, NV_TRUE, false, false, true);
     if (pure) { const SInt64 us = (SInt64)((mach_absolute_time() - ft0) / 1000);
         OSAddAtomic64(us, &gFlipUsSum); OSAddAtomic64(1, &gFlipN); if (us > gFlipUsMax) gFlipUsMax = us; }
-    // IN_PROGRESS on a refusal is the previous flip still on its way (submitConfig's late path, or NVKMS's own answer
-    // to a flip over an outstanding one): the caller keeps its frame and presents the next.
     int rc = ok ? (int)rep->flipResult : rep->flipResult == NV_KMS_FLIP_RESULT_IN_PROGRESS ? (int)NV_KMS_FLIP_RESULT_IN_PROGRESS : -1;
-    IOFree(cfg, sizeof *cfg); IOFree(rep, sizeof *rep);
+    if (tempAlloc) { IOFree(cfg, sizeof *cfg); IOFree(rep, sizeof *rep); }
     if (rcOut) *rcOut = rc;
     const bool accepted = ok && rc == NV_KMS_FLIP_RESULT_SUCCESS;
     if (accepted) fFrontSurf = surf;
     fFlipCount++;
-    if (fFlipCount <= 8 || (fFlipCount % 600) == 0)
+    if (fFlipCount <= 8 || (fbVerbose() && (fFlipCount % 600) == 0))
         FBLOG("flipToMemory #%u -> ok %u rc %d (surface %s memory %s)",
               fFlipCount, (unsigned)ok, rc, surf ? "set" : "null", mem ? "set" : "null");
     if (accepted && mem && OSCompareAndSwap(1, 0, &fServerFresh) && (fTransform || fCurTransform) && fConnect.proc) {

@@ -101,6 +101,8 @@ static constexpr unsigned kNvTempIntervalMs  = 250;
 // Nothing touches BAR0 until the GPU has settled: bring-up still runs for a while after start().
 static constexpr unsigned kNvTempFirstMs     = 5000;
 static constexpr unsigned kNvUtilIntervalMs  = 1000;
+static int gNvTempIntervalMs = (int)kNvTempIntervalMs * 4;
+static int gNvUtilIntervalMs = (int)kNvUtilIntervalMs * 3;
 #ifndef NMX_ACCEL   // read only by the NVIDIA build's utilisation publisher
 static constexpr uint64_t kNvUtilMaxAgeNs    = 5000000000ULL;
 #endif
@@ -980,7 +982,12 @@ public:
         if (!me) return;
         me->sampleTemperature();
         me->publishStatistics();
-        if (me->fTempTimer) me->fTempTimer->setTimeoutMS(kNvTempIntervalMs);
+        if (me->fTempTimer) {
+            int ms = gNvTempIntervalMs;
+            if (ms < 100) ms = 100;
+            if (ms > 60000) ms = 60000;
+            me->fTempTimer->setTimeoutMS((UInt32)ms);
+        }
     }
 
     void sampleTemperature() {
@@ -1046,7 +1053,10 @@ public:
     static void utilTimerFired(OSObject *owner, IOTimerEventSource *sender) {
         NVAccel *me = (NVAccel *)owner;
         me->sampleUtilization();
-        sender->setTimeoutMS(kNvUtilIntervalMs);
+        int ms = gNvUtilIntervalMs;
+        if (ms < 250) ms = 250;
+        if (ms > 60000) ms = 60000;
+        sender->setTimeoutMS((UInt32)ms);
     }
 
     void sampleUtilization() {
@@ -1461,14 +1471,20 @@ IOReturn NVDisplayPipe::validateTransaction(IOAccelDisplayPipeTransaction2 *)
 }
 
 static bool nvAccelIopAsyncBusy(const void *pipe);
-bool NVDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *)
+static bool nvAccelIopTxnInFlight(const void *pipe, const void *txn);
+static int gIopRingOn = 1;
+static int gIopRingDepth = 2;
+static SInt64 gCntIopRingQueued = 0;
+bool NVDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *txn)
 {
-    return gNvIop != 0 && !nvAccelIopAsyncBusy(this);
+    if (!gNvIop) return false;
+    if (gIopRingOn && txn) return !nvAccelIopTxnInFlight(this, txn);
+    return !nvAccelIopAsyncBusy(this);
 }
 
 static void nvAccelSurfScanoutSync(IOSurface *s);
 static bool nvAccelSurfCopyReady(IOSurface *s, unsigned head);
-static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pipe);
+static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pipe, void *txn = nullptr);
 static bool nvSurfWaitReady(unsigned int id);
 static bool nvAccelHybridImport(IOService *fb, unsigned head, IOSurface *s, NVVidMemory *vram);
 static bool nvAccelHybridDma(NVDisplayPipe *pipe, IOService *fb, unsigned head, IOSurface *s);
@@ -1519,7 +1535,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         // a frame of one flat colour, held back: the previous picture stays (nmflatskip)
         OSAddAtomic64(1, &gCntFlatHeld);
         return kIOReturnSuccess;
-    } else if (s && nvAccelIopFlip(fb, head, s, this)) {
+    } else if (s && nvAccelIopFlip(fb, head, s, this, txn)) {
         OSAddAtomic64(1, &gCntIopSrcSurf); OSAddAtomic64(1, &gCntIopOk); OSAddAtomic64(1, &gCntIopOkHead[head]);
         return kIOReturnSuccess;
     } else if (s && gNmHybrid >= NMH_DMA && nvAccelHybridDma(this, fb, head, s)) {
@@ -1750,9 +1766,10 @@ static int gSurfGpuOn = 1;
 static SInt64 gCntSurfMarks, gCntSurfWaits, gCntSurfTimeouts;
 static int gSurfWaitMaxUs;
 static const unsigned kSurfGpuWaitMs = 100;   // a GPU that has not finished a composite in 100 ms is hung; flip anyway
-struct NVSurfPending { unsigned int id; unsigned int seq; };
-static const unsigned kSurfPendSlots = 64;
-static NVSurfPending gSurfPend[64];
+struct NVSurfPending { unsigned int id; unsigned int seq; unsigned int waiters; };
+static const unsigned kSurfPendSlots = 256;
+static NVSurfPending gSurfPend[256];
+static volatile SInt32 gSurfPendActive = 0;
 static unsigned int gSurfPendSeq;
 static IOLock *gSurfPendLock;
 static IOLock *nvSurfLock()
@@ -1769,14 +1786,20 @@ static void nvSurfMark(unsigned int id, bool pending)
     for (unsigned i = 0; i < kSurfPendSlots; i++) {
         if (gSurfPend[i].id == id) { slot = i; break; }
         if (slot == kSurfPendSlots && !gSurfPend[i].id) slot = i;
-        if (gSurfPend[i].seq < gSurfPend[oldest].seq) oldest = i;
+        if ((int)(gSurfPend[i].seq - gSurfPend[oldest].seq) < 0) oldest = i;
     }
     if (pending) {
-        if (slot == kSurfPendSlots) slot = oldest;   // 64 surfaces in flight at once is not a compositor; the oldest mark goes
-        gSurfPend[slot].id = id; gSurfPend[slot].seq = ++gSurfPendSeq;
+        if (slot == kSurfPendSlots) slot = oldest;
+        const bool wasEmpty = (gSurfPend[slot].id == 0);
+        if (!wasEmpty && gSurfPend[slot].id != id && gSurfPend[slot].waiters > 0)
+            IOLockWakeup(l, (event_t)&gSurfPend[slot], false);
+        gSurfPend[slot].id = id;
+        gSurfPend[slot].seq = ++gSurfPendSeq;
+        if (wasEmpty) OSIncrementAtomic(&gSurfPendActive);
     } else if (slot < kSurfPendSlots && gSurfPend[slot].id == id) {
         gSurfPend[slot].id = 0;
-        IOLockWakeup(l, gSurfPend, false);
+        OSDecrementAtomic(&gSurfPendActive);
+        if (gSurfPend[slot].waiters > 0) IOLockWakeup(l, (event_t)&gSurfPend[slot], false);
     }
     IOLockUnlock(l);
     OSAddAtomic64(1, &gCntSurfMarks);
@@ -1784,23 +1807,35 @@ static void nvSurfMark(unsigned int id, bool pending)
 static bool nvSurfWaitReady(unsigned int id)
 {
     IOLock *l = gSurfPendLock;
-    if (!l || !id || !gSurfGpuOn) return true;   // switched off: marks left from before never hold a swap
-    uint64_t start = mach_absolute_time(), deadline = 0;
-    clock_interval_to_deadline(kSurfGpuWaitMs, kMillisecondScale, &deadline);
+    if (!l || !id || !gSurfGpuOn || __atomic_load_n(&gSurfPendActive, __ATOMIC_ACQUIRE) <= 0) return true;
     bool waited = false, ready = true;
+    uint64_t start = 0, deadline = 0;
     IOLockLock(l);
     for (;;) {
         unsigned i = 0;
         while (i < kSurfPendSlots && gSurfPend[i].id != id) i++;
         if (i == kSurfPendSlots) break;
-        if (mach_absolute_time() >= deadline) { gSurfPend[i].id = 0; ready = false; break; }
+        if (!start) {
+            start = mach_absolute_time();
+            clock_interval_to_deadline(kSurfGpuWaitMs, kMillisecondScale, &deadline);
+        }
+        if (mach_absolute_time() >= deadline) {
+            gSurfPend[i].id = 0;
+            OSDecrementAtomic(&gSurfPendActive);
+            if (gSurfPend[i].waiters > 0) IOLockWakeup(l, (event_t)&gSurfPend[i], false);
+            ready = false;
+            break;
+        }
         waited = true;
-        IOLockSleepDeadline(l, gSurfPend, deadline, THREAD_UNINT);
+        gSurfPend[i].waiters++;
+        IOLockSleepDeadline(l, (event_t)&gSurfPend[i], deadline, THREAD_UNINT);
+        gSurfPend[i].waiters--;
     }
     IOLockUnlock(l);
     if (waited) {
         uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
-        if ((int)(ns / 1000) > gSurfWaitMaxUs) gSurfWaitMaxUs = (int)(ns / 1000);
+        const int us = (int)(ns / 1000);
+        if (us > gSurfWaitMaxUs) gSurfWaitMaxUs = us;
         OSAddAtomic64(1, ready ? &gCntSurfWaits : &gCntSurfTimeouts);
     }
     return ready;
@@ -1809,7 +1844,7 @@ static bool nvSurfWaitReady(unsigned int id)
 static bool nvSurfIsPending(unsigned int id)
 {
     IOLock *l = gSurfPendLock;
-    if (!l || !id || !gSurfGpuOn) return false;
+    if (!l || !id || !gSurfGpuOn || __atomic_load_n(&gSurfPendActive, __ATOMIC_ACQUIRE) <= 0) return false;
     bool p = false;
     IOLockLock(l);
     for (unsigned i = 0; i < kSurfPendSlots && !p; i++) p = gSurfPend[i].id == id;
@@ -1822,12 +1857,19 @@ static bool nvSurfIsPending(unsigned int id)
 // of the lock while it waits, only when the current thread owns it at one level, and takes it back before it goes on.
 // Enabled by default in Round 13; debug.nvaccel_pageoff_unlocked_wait=0 reverts live.
 static int gPoUnlocked = 1;
+static int gPoUnlockedCopy = 1;
 static SInt64 gCntPoUnlocked, gCntPoNotOwner;
 static int gPoUnlockedMaxUs;
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_pageoff_unlocked_wait, CTLFLAG_RW | CTLFLAG_LOCKED, &gPoUnlocked, 0, "1 = a page-off waits for the GPU without the accelerator lock");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_pageoff_unlocked_copy, CTLFLAG_RW | CTLFLAG_LOCKED, &gPoUnlockedCopy, 0, "1 = a page-off drops the accelerator lock across CE DMA and CPU copy");
 NVACCEL_CNT(nvaccel_pageoff_unlocked_waits,   gCntPoUnlocked, "page-offs that waited for the GPU without the accelerator lock");
 NVACCEL_CNT(nvaccel_pageoff_locked_not_owner, gCntPoNotOwner, "page-offs with a pending surface that waited locked because the thread was not the lock's owner at one level");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_pageoff_unlocked_wait_max_us, CTLFLAG_RD | CTLFLAG_LOCKED, &gPoUnlockedMaxUs, 0, "longest unlocked page-off wait, us");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_temp_interval_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &gNvTempIntervalMs, 0, "GPU temperature/stats publish interval (ms)");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_util_interval_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &gNvUtilIntervalMs, 0, "GPU RM utilization RPC interval (ms)");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_ring, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopRingOn, 0, "1 = pipelined per-head DisplayPipe FIFO ring with per-transaction completion");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_ring_depth, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopRingDepth, 0, "max queued async frames behind the active flip (1..3)");
+NVACCEL_CNT(nvaccel_iop_ring_queued, gCntIopRingQueued, "frames queued into the DisplayPipe FIFO ring without stalling WindowServer");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_surface_gpu, CTLFLAG_RD | CTLFLAG_LOCKED, &gSurfGpuOn, 0, "1 = WindowServer swaps wait for GPU completion here (same value as nvaccel_surface_gpu_on)");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_surface_gpu_on, CTLFLAG_RW | CTLFLAG_LOCKED, &gSurfGpuOn, 0, "0 = WindowServer waits for its own composites again (the plugin re-asks every second)");
 NVACCEL_CNT(nvaccel_surface_gpu_marks,    gCntSurfMarks,    "pending/ready marks from WindowServer");
@@ -1883,8 +1925,12 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu);    sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_on);
     sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_marks); sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_waits);
     sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_timeouts); sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_wait_max_us);
-    sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_unlocked_wait); sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_unlocked_waits);
+    sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_unlocked_wait); sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_unlocked_copy);
+    sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_unlocked_waits);
     sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_locked_not_owner); sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_unlocked_wait_max_us);
+    sysctl_register_oid(&sysctl__debug_nvaccel_temp_interval_ms); sysctl_register_oid(&sysctl__debug_nvaccel_util_interval_ms);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_ring); sysctl_register_oid(&sysctl__debug_nvaccel_iop_ring_depth);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_ring_queued);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_async_refused); sysctl_register_oid(&sysctl__debug_nvaccel_iop_async_drop);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_late);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h0);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h1);
@@ -2052,13 +2098,18 @@ static bool nvSVPend(unsigned id, int op, NVResource *resource = nullptr)
         if (gNVSVPendId[i] == id) {
             r = true;
             if (op == 0) { gNVSVPendId[i] = 0; gNVSVPendResource[i] = nullptr; }
-            else if (op == 1) gNVSVPendResource[i] = resource;
+            else if (op == 1) { gNVSVPendResource[i] = resource; if (resource) __atomic_store_n(&resource->fInSVPend, 1, __ATOMIC_RELEASE); }
             break;
         }
         if (!gNVSVPendId[i] && freeSlot < 0) freeSlot = i;
     }
-    if (op == 1 && !r) { if (freeSlot >= 0) { gNVSVPendId[freeSlot] = id; gNVSVPendResource[freeSlot] = resource; r = true; } }
-    else if (op == 1) r = true;
+    if (op == 1 && !r) {
+        if (freeSlot >= 0) {
+            gNVSVPendId[freeSlot] = id; gNVSVPendResource[freeSlot] = resource;
+            if (resource) __atomic_store_n(&resource->fInSVPend, 1, __ATOMIC_RELEASE);
+            r = true;
+        }
+    } else if (op == 1) r = true;
     IOSimpleLockUnlock(gNVSVPendLock);
     return r;
 }
@@ -2066,17 +2117,26 @@ static bool nvSVPend(unsigned id, int op, NVResource *resource = nullptr)
 // dereference a device cache during destruction, or clear a newer owner's mark.
 static void nvSVForgetResource(NVResource *resource)
 {
-    if (!resource || !gNVSVPendLock) return;
+    if (!resource || !__atomic_load_n(&resource->fInSVPend, __ATOMIC_ACQUIRE)) return;
+    if (!gNVSVPendLock) return;
     IOSimpleLockLock(gNVSVPendLock);
     for (unsigned i = 0; i < kNVSVPend; i++) if (gNVSVPendResource[i] == resource) {
         gNVSVPendId[i] = 0;
         gNVSVPendResource[i] = nullptr;
     }
+    __atomic_store_n(&resource->fInSVPend, 0, __ATOMIC_RELEASE);
     IOSimpleLockUnlock(gNVSVPendLock);
 }
 static void    *gNVSVRoot;
 static unsigned gNVSVOk, gNVSVRefused;
-static inline void nvSVZero(void *p, unsigned long n) { volatile unsigned char *b = (volatile unsigned char *)p; while (n--) *b++ = 0; }
+static inline void nvSVZero(void *p, unsigned long n)
+{
+    unsigned char *b = (unsigned char *)p;
+    size_t q = (size_t)(n >> 3);
+    if (q) __asm__ __volatile__("rep stosq" : "+D"(b), "+c"(q) : "a"(0ULL) : "memory");
+    size_t r = (size_t)(n & 7);
+    if (r) __asm__ __volatile__("rep stosb" : "+D"(b), "+c"(r) : "a"((unsigned char)0) : "memory");
+}
 
 static unsigned gNVSVDirty, gNVSVDirtyRefused, gNVSVPageoff, gNVSVPageoffFail;
 // sysctl debug.nvaccel_svdiag=N logs the next N surface dirty marks and page-offs (surface, result, path); 0 = off
@@ -2123,12 +2183,16 @@ static bool nvAccelRestoreParkedForDirty(NVResource *res, NVVidMemory *vm, unsig
 }
 // The marks arrive through NVK's surface escape (NVRM_ESC_SURF_DIRTY with plane NVRM_SS_PLANE_GPU_MARK | pending): the
 // WindowServer sandbox denies sysctl writes. Only WindowServer's own marks are taken, so no other process can hold a swap.
-static unsigned nvSurfGpuEscape(const struct NVRMSurfShareEsc *p)
+static task_t volatile gWsTaskCache = nullptr;
+static unsigned nvSurfGpuEscape(const struct NVRMSurfShareEsc *p, task_t task)
 {
     if (!gSurfGpuOn) return NVRM_SS_OFF;
-    char nm[32] = { 0 };
-    proc_selfname(nm, sizeof nm);
-    if (strcmp(nm, "WindowServer")) return NVRM_SS_OFF;
+    if (!task || task != __atomic_load_n(&gWsTaskCache, __ATOMIC_ACQUIRE)) {
+        char nm[32] = { 0 };
+        proc_selfname(nm, sizeof nm);
+        if (strcmp(nm, "WindowServer")) return NVRM_SS_OFF;
+        if (task) __atomic_store_n(&gWsTaskCache, task, __ATOMIC_RELEASE);
+    }
     if (p->surfaceID) nvSurfMark(p->surfaceID, (p->plane & 1u) != 0);
     return 0;
 }
@@ -2136,7 +2200,7 @@ static IOReturn nvAccelSurfVram(NVAccel *owner, struct NVRMSurfShareEsc *p, task
 {
     if (p->version == NVRM_SURFSHARE_VERSION && cmd == NVRM_ESC_SURF_DIRTY && (p->plane & NVRM_SS_PLANE_GPU_MARK)) {
         p->hSrcClient = p->hSrcMemory = 0;
-        p->status = nvSurfGpuEscape(p);
+        p->status = nvSurfGpuEscape(p, task);
         return kIOReturnSuccess;
     }
     p->hSrcClient = p->hSrcMemory = 0;
@@ -2241,6 +2305,19 @@ static IOBufferMemoryDescriptor *nvSVStage(unsigned long long len)
 #else
 #define NV_FAM_PAGEOFF(ev, a1, out, a3) IOAccelResource2::pageoff(ev, a1, out, a3)
 #endif
+static const OSSymbol *nvAccelPageoffSym()
+{
+    static const OSSymbol *sPoSym = nullptr;
+    const OSSymbol *sym = __atomic_load_n(&sPoSym, __ATOMIC_ACQUIRE);
+    if (!sym) {
+        const OSSymbol *fresh = OSSymbol::withCStringNoCopy(NVRM_SS_FN_PAGEOFF);
+        if (fresh) {
+            if (!OSCompareAndSwapPtr(nullptr, (void *)fresh, (void *volatile *)&sPoSym)) fresh->release();
+            sym = __atomic_load_n(&sPoSym, __ATOMIC_ACQUIRE);
+        }
+    }
+    return sym;
+}
 void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long long a3)
 {
     volatile unsigned char *r = (volatile unsigned char *)this;
@@ -2262,31 +2339,56 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
     // While the accelerator lock is free (the unlocked wait below) another thread may drop the last reference to this
     // resource or to its accelerator. Both are held until this function returns, so nothing here ever reads freed memory;
     // whatever the family changed meanwhile is read again after the lock is back.
-    struct NVHold { OSObject *o = nullptr; ~NVHold() { if (o) o->release(); } } holdRes, holdAccel;
+    struct NVHold { OSObject *o = nullptr; ~NVHold() { if (o) o->release(); } } holdRes, holdAccel, holdVm, holdSurf;
+    NVAccel *a = NVAccel::resolve(fAccel);
     {   const unsigned sid = _ZNK9IOSurface12getSurfaceIDEv(surf);
-        NVAccel *a = NVAccel::resolve(fAccel);
-        if (gPoUnlocked && a && nvSurfIsPending(sid) && a->mayRelease()) {
-            const uint64_t t0 = mach_absolute_time();
-            retain(); holdRes.o = this;
-            a->retain(); holdAccel.o = a;
-            nvFamUnlock(a);
-            nvSurfWaitReady(sid);
-            nvFamLock(a, false);
-            uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
-            if ((int)(ns / 1000) > gPoUnlockedMaxUs) gPoUnlockedMaxUs = (int)(ns / 1000);
-            OSAddAtomic64(1, &gCntPoUnlocked);
-            // while the lock was free the family may have changed the resource: read everything again
-            cache = *(void *volatile *)(r + kNvResCache);
-            vm = nvres_vidmem(this);
-            surf = (r[kNvResType] == 0xc0 && cache) ? *(void *volatile *)((unsigned char *)cache + 0x10) : nullptr;
-            if (!surf || !vm || !vm->fRmHandle || vm->fScanout || !vm->fBytes || !nvAccelRmHandles(fAccel, &h)) { NV_FAM_PAGEOFF(ev, a1, out, a3); return; }
-        } else {
-            if (gPoUnlocked && a && nvSurfIsPending(sid)) OSAddAtomic64(1, &gCntPoNotOwner);
-            nvSurfWaitReady(sid);
+        const bool isPend = nvSurfIsPending(sid);
+        if (isPend) {
+            if (gPoUnlocked && a && a->mayRelease()) {
+                const uint64_t t0 = mach_absolute_time();
+                retain(); holdRes.o = this;
+                a->retain(); holdAccel.o = a;
+                nvFamUnlock(a);
+                nvSurfWaitReady(sid);
+                nvFamLock(a, false);
+                uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+                if ((int)(ns / 1000) > gPoUnlockedMaxUs) gPoUnlockedMaxUs = (int)(ns / 1000);
+                OSAddAtomic64(1, &gCntPoUnlocked);
+                // while the lock was free the family may have changed the resource: read everything again
+                cache = *(void *volatile *)(r + kNvResCache);
+                vm = nvres_vidmem(this);
+                surf = (r[kNvResType] == 0xc0 && cache) ? *(void *volatile *)((unsigned char *)cache + 0x10) : nullptr;
+                if (!surf || !vm || !vm->fRmHandle || vm->fScanout || !vm->fBytes || !nvAccelRmHandles(fAccel, &h)) { NV_FAM_PAGEOFF(ev, a1, out, a3); return; }
+            } else {
+                if (gPoUnlocked && a) OSAddAtomic64(1, &gCntPoNotOwner);
+                nvSurfWaitReady(sid);
+            }
         }
     }
     IOMemoryDescriptor *md = (IOMemoryDescriptor *)_ZNK9IOSurface19getMemoryDescriptorEv(surf);
-    if (!md || md->prepare(kIODirectionNone) != kIOReturnSuccess) {
+    if (!md) {
+        gNVSVPageoffFail++;
+        ALOG("surfvram pageoff: res %p surface pages could not be wired (md %p) -- family pageoff instead", this, md);
+        NV_FAM_PAGEOFF(ev, a1, out, a3);
+        return;
+    }
+    const unsigned sid = _ZNK9IOSurface12getSurfaceIDEv(surf);
+    void *rmHandle = vm->fRmHandle;
+    const unsigned long long vmBytes = vm->fBytes;
+    const unsigned long long vmCookie = vm->fAllocationCookie;
+    IOService *nvrm = nvAccelNVRM(fAccel);
+    const OSSymbol *poSym = nvAccelPageoffSym();
+    bool droppedForCopy = false;
+    if (gPoUnlockedCopy && a && a->mayRelease()) {
+        if (!holdRes.o) { retain(); holdRes.o = this; }
+        if (!holdAccel.o) { a->retain(); holdAccel.o = a; }
+        vm->retain(); holdVm.o = vm;
+        ((OSObject *)surf)->retain(); holdSurf.o = (OSObject *)surf;
+        nvFamUnlock(a);
+        droppedForCopy = true;
+    }
+    if (md->prepare(kIODirectionNone) != kIOReturnSuccess) {
+        if (droppedForCopy) nvFamLock(a, false);
         gNVSVPageoffFail++;
         ALOG("surfvram pageoff: res %p surface pages could not be wired (md %p) -- family pageoff instead", this, md);
         NV_FAM_PAGEOFF(ev, a1, out, a3);
@@ -2294,7 +2396,7 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
     }
     bool mayUnwire = true;
     unsigned long long len = md->getLength();
-    if (len > vm->fBytes) len = vm->fBytes;
+    if (len > vmBytes) len = vmBytes;
     unsigned long long pages = (len + 4095) >> 12;
     bool ok = false; unsigned st = NVRM_SS_OFF; unsigned long long usec = 0, cpuUs = 0;
     bool staged = false;
@@ -2307,17 +2409,15 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
         if (spa) {
             for (unsigned long long k = 0; k < pages; k++) spa[k] = sp + k * 4096;
             struct NVRMSurfPageoff q; nvSVZero(&q, sizeof q);
-            q.version = NVRM_SS_RM_VERSION; q.status = NVRM_SS_OFF; q.kapiDevice = h.kapiDevice; q.kapiMemory = vm->fRmHandle;
+            q.version = NVRM_SS_RM_VERSION; q.status = NVRM_SS_OFF; q.kapiDevice = h.kapiDevice; q.kapiMemory = rmHandle;
             q.pages = spa; q.pageCount = pages; q.length = len;
-            IOService *nvrm = nvAccelNVRM(fAccel);
-            const OSSymbol *sym = OSSymbol::withCStringNoCopy(NVRM_SS_FN_PAGEOFF);
-            if (nvrm && sym) nvrm->callPlatformFunction(sym, false, &q, nullptr, nullptr, nullptr);
-            if (sym) sym->release();
+            if (nvrm && poSym) nvrm->callPlatformFunction(poSym, false, &q, nullptr, nullptr, nullptr);
             st = q.status; usec = q.usec;
             if (st == 0) {
                 const uint64_t t0 = mach_absolute_time();
                 const IOByteCount w = md->writeBytes(0, sb->getBytesNoCopy(), (IOByteCount)len);
-                cpuUs = (mach_absolute_time() - t0) / 1000;
+                uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+                cpuUs = ns / 1000;
                 ok = (w == (IOByteCount)len);
                 if (!ok) st = NVRM_SS_TOO_SMALL;
                 else gNVSVStaged++;
@@ -2341,12 +2441,9 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
         }
         if (i == pages) {
             struct NVRMSurfPageoff q; nvSVZero(&q, sizeof q);
-            q.version = NVRM_SS_RM_VERSION; q.status = NVRM_SS_OFF; q.kapiDevice = h.kapiDevice; q.kapiMemory = vm->fRmHandle;
+            q.version = NVRM_SS_RM_VERSION; q.status = NVRM_SS_OFF; q.kapiDevice = h.kapiDevice; q.kapiMemory = rmHandle;
             q.pages = pa; q.pageCount = pages; q.length = len;
-            IOService *nvrm = nvAccelNVRM(fAccel);
-            const OSSymbol *sym = OSSymbol::withCStringNoCopy(NVRM_SS_FN_PAGEOFF);
-            if (nvrm && sym) nvrm->callPlatformFunction(sym, false, &q, nullptr, nullptr, nullptr);
-            if (sym) sym->release();
+            if (nvrm && poSym) nvrm->callPlatformFunction(poSym, false, &q, nullptr, nullptr, nullptr);
             st = q.status; usec = q.usec; ok = st == 0;
             if (st == 0x65u) mayUnwire = false;
         }
@@ -2354,8 +2451,13 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
     }
     if (mayUnwire) md->complete(kIODirectionNone);
     else ALOG("surfvram pageoff: res %p CE copy TIMED OUT -- surface pages stay wired (%llu B)", this, len);
+    if (droppedForCopy) {
+        nvFamLock(a, false);
+        NVVidMemory *curVm = nvres_vidmem(this);
+        if (!curVm || curVm->fRmHandle != rmHandle || curVm->fAllocationCookie != vmCookie) ok = false;
+    }
     if (ok) {
-        nvSVPend(_ZNK9IOSurface12getSurfaceIDEv(surf), 0);
+        nvSVPend(sid, 0);
         volatile unsigned short *valid = *(unsigned short *volatile *)(r + kNvResValid);
         if (valid) valid[0] |= 1;
         gNVSVPageoff++;
@@ -2371,7 +2473,8 @@ static bool gIopFlipped[kNvMaxFB];
 static unsigned gIopFlipLogs;
 static bool nvAccelIopFlipNo(int why) { OSAddAtomic64(1, &gCntIopFlipNo[why & 7]); return false; }
 struct NVIopFlipCache { IOSurface *s; NVResource *res; NVVidMemory *vm; void *kmem; unsigned long long bytes; unsigned long long use; };
-static NVIopFlipCache gIopFlipCache[8];
+static const unsigned kIopFlipCacheSlots = 32;
+static NVIopFlipCache gIopFlipCache[kIopFlipCacheSlots];
 static IOSimpleLock *gIopFlipCacheLock;
 static unsigned long long gIopFlipCacheTick;
 static bool nvAccelIopCacheGet(IOSurface *s, NVResource **res, NVVidMemory **vm, void **kmem, unsigned long long *bytes)
@@ -2380,7 +2483,7 @@ static bool nvAccelIopCacheGet(IOSurface *s, NVResource **res, NVVidMemory **vm,
     bool hit = false;
     IOSurface *dropS = nullptr; NVResource *dropRes = nullptr; NVVidMemory *dropVm = nullptr;
     IOSimpleLockLock(gIopFlipCacheLock);
-    for (unsigned i = 0; i < 8; i++) if (gIopFlipCache[i].s == s) {
+    for (unsigned i = 0; i < kIopFlipCacheSlots; i++) if (gIopFlipCache[i].s == s) {
         NVResource *r = gIopFlipCache[i].res;
         NVVidMemory *v = gIopFlipCache[i].vm;
         if (r && v && v->fRmHandle == gIopFlipCache[i].kmem && v->fBytes == gIopFlipCache[i].bytes) {
@@ -2411,12 +2514,13 @@ static void nvAccelIopCachePut(IOSurface *s, NVResource *res, NVVidMemory *vm, v
     ((OSObject *)res)->retain();
     ((OSObject *)vm)->retain();
     IOSimpleLockLock(gIopFlipCacheLock);
-    unsigned k = 0;
-    for (unsigned i = 0; i < 8; i++) {
+    unsigned k = kIopFlipCacheSlots, empty = kIopFlipCacheSlots, lru = 0;
+    for (unsigned i = 0; i < kIopFlipCacheSlots; i++) {
         if (gIopFlipCache[i].s == s) { k = i; break; }
-        if (!gIopFlipCache[i].s) { k = i; break; }
-        if (gIopFlipCache[i].use < gIopFlipCache[k].use) k = i;
+        if (!gIopFlipCache[i].s && empty == kIopFlipCacheSlots) empty = i;
+        if (gIopFlipCache[i].use < gIopFlipCache[lru].use) lru = i;
     }
+    if (k == kIopFlipCacheSlots) k = (empty < kIopFlipCacheSlots) ? empty : lru;
     dropS = gIopFlipCache[k].s; dropRes = gIopFlipCache[k].res; dropVm = gIopFlipCache[k].vm;
     gIopFlipCache[k].s = s; gIopFlipCache[k].res = res; gIopFlipCache[k].vm = vm; gIopFlipCache[k].kmem = kmem;
     gIopFlipCache[k].bytes = bytes; gIopFlipCache[k].use = ++gIopFlipCacheTick;
@@ -2436,27 +2540,34 @@ void _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv(void *pipe, void *ar
 struct thread_call *thread_call_allocate(void (*func)(void *, void *), void *param0);
 int thread_call_enter(struct thread_call *call);
 }
-// next/nextF: one frame WindowServer presented while the previous flip was still in flight past the bound, taken by
-// the worker as soon as that flip lands (guarded by gIopAsLock, like busy's clearing).
-struct NVIopAsync { void *pipe; IOService *fb; IOSurface *s; struct NVRMFlipRequest f; volatile SInt32 busy; struct thread_call *call;
-                    IOSurface *next; struct NVRMFlipRequest nextF; };
+static const unsigned kIopRingCap = 4;
+struct NVIopSlot { void *txn; IOSurface *s; struct NVRMFlipRequest f; };
+struct NVIopAsync {
+    void *pipe; IOService *fb; IOSurface *s; struct NVRMFlipRequest f;
+    volatile SInt32 busy; struct thread_call *call;
+    IOSurface *next; struct NVRMFlipRequest nextF;
+    NVIopSlot ring[kIopRingCap];
+    unsigned rHead, rTail, rCount;
+    void *volatile curTxn;
+    void *volatile ringTxn[kIopRingCap];
+    uint64_t flipWaitUsCache, flipWaitUsTs;
+};
 static NVIopAsync gIopAs[kNvMaxFB];
 static SInt32 gIopAsyncRefuseRun;
-// WindowServer's next present waits here while the previous asynchronous flip is still on its way to the panel. It
-// waited in IOSleep(1) steps, each overshooting by a millisecond or more - a large slice of a 6.9 ms frame at 144 Hz,
-// where the desktop then ran near half the panel rate. The flip's worker wakes the waiter when it finishes; the busy
-// flag is still re-read at least every 250 us. The bound is one refresh period and a quarter, published by the
-// framebuffer from its mode (NVRMFlipWaitUs): a flip in flight lands at the next vblank, so a wait past that only
-// holds WindowServer's thread; the frame is dropped instead and the next one follows the flip.
 static IOLock *gIopAsLock;
-static uint64_t nvAccelFlipWaitUs(IOService *fb)
+static uint64_t nvAccelFlipWaitUs(IOService *fb, NVIopAsync *e = nullptr)
 {
-    // A retained copy: a mode switch republishes the property, which releases the number getProperty would return.
+    if (e && e->flipWaitUsCache) {
+        uint64_t ageNs = 0; absolutetime_to_nanoseconds(mach_absolute_time() - e->flipWaitUsTs, &ageNs);
+        if (ageNs < 1000000000ull) return e->flipWaitUsCache;
+    }
     OSObject *o = fb ? fb->copyProperty("NVRMFlipWaitUs") : nullptr;
     OSNumber *n = OSDynamicCast(OSNumber, o);
     const uint64_t us = n ? n->unsigned64BitValue() : 0;
     if (o) o->release();
-    return us ? us : 50000;   // before the framebuffer has a mode, the old 50 ms
+    const uint64_t res = us ? us : 50000;
+    if (e) { e->flipWaitUsCache = res; e->flipWaitUsTs = mach_absolute_time(); }
+    return res;
 }
 // What the framebuffer's answer to a flip means for the frame: on the panel, kept (busy: the flip before it is still
 // landing, the next present follows it), or refused (copied, and three in a row turn the asynchronous swap off).
@@ -2472,6 +2583,17 @@ static bool nvAccelIopAsyncBusy(const void *pipe)
 {
     for (unsigned h = 0; h < kNvMaxFB; h++)
         if (gIopAs[h].pipe == pipe && __atomic_load_n(&gIopAs[h].busy, __ATOMIC_ACQUIRE)) return true;
+    return false;
+}
+static bool nvAccelIopTxnInFlight(const void *pipe, const void *txn)
+{
+    for (unsigned h = 0; h < kNvMaxFB; h++) {
+        if (gIopAs[h].pipe != pipe) continue;
+        // Read ringTxn[] BEFORE curTxn to pair with worker's promote order (store curTxn, then clear ringTxn).
+        for (unsigned i = 0; i < kIopRingCap; i++)
+            if (__atomic_load_n(&gIopAs[h].ringTxn[i], __ATOMIC_ACQUIRE) == txn) return true;
+        if (__atomic_load_n(&gIopAs[h].curTxn, __ATOMIC_ACQUIRE) == txn) return true;
+    }
     return false;
 }
 static const OSSymbol *nvAccelFlipSym()
@@ -2521,45 +2643,123 @@ static void nvAccelIopAsyncRun(void *p0, void *)
         }
         ((OSObject *)s)->release();
     }
-    // A frame queued behind this flip follows it at once; otherwise the worker is free and the waiter is woken.
+    // Promote the next queued frame (FIFO ring first, then legacy next slot) BEFORE firing signalTransactionInterrupt
+    // so isTransactionComplete(prevTxn) immediately returns true while isTransactionComplete(nextTxn) stays false.
     IOSurface *queued = nullptr;
     if (gIopAsLock) {
         IOLockLock(gIopAsLock);
-        queued = e->next; e->next = nullptr;
-        if (queued) { for (unsigned i = 0; i < sizeof e->f; i++) ((volatile unsigned char *)&e->f)[i] = ((const volatile unsigned char *)&e->nextF)[i]; }
-        else { __atomic_store_n(&e->busy, 0, __ATOMIC_RELEASE); IOLockWakeup(gIopAsLock, (event_t)&e->busy, false); }
+        if (e->rCount > 0) {
+            const unsigned slot = e->rHead;
+            queued = e->ring[slot].s;
+            e->f = e->ring[slot].f;
+            void *nextTxn = e->ring[slot].txn;
+            e->ring[slot].s = nullptr;
+            e->ring[slot].txn = nullptr;
+            // Store curTxn BEFORE clearing ringTxn[slot] so nvAccelIopTxnInFlight never misses nextTxn.
+            __atomic_store_n(&e->curTxn, nextTxn, __ATOMIC_RELEASE);
+            __atomic_store_n(&e->ringTxn[slot], nullptr, __ATOMIC_RELEASE);
+            e->rHead = (slot + 1) & (kIopRingCap - 1);
+            e->rCount--;
+            IOLockWakeup(gIopAsLock, (event_t)&e->rCount, false);
+        } else if (e->next) {
+            queued = e->next; e->next = nullptr;
+            e->f = e->nextF;
+            __atomic_store_n(&e->curTxn, nullptr, __ATOMIC_RELEASE);
+        } else {
+            __atomic_store_n(&e->curTxn, nullptr, __ATOMIC_RELEASE);
+            __atomic_store_n(&e->busy, 0, __ATOMIC_RELEASE);
+            IOLockWakeup(gIopAsLock, (event_t)&e->busy, false);
+            IOLockWakeup(gIopAsLock, (event_t)&e->rCount, false);
+        }
         IOLockUnlock(gIopAsLock);
     } else {
+        __atomic_store_n(&e->curTxn, nullptr, __ATOMIC_RELEASE);
         __atomic_store_n(&e->busy, 0, __ATOMIC_RELEASE);
     }
     _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv(e->pipe, nullptr);
     if (queued) { s = queued; goto again; }
 }
-static bool nvAccelIopAsyncStart(void *pipe, IOService *fb, unsigned head, IOSurface *s, const struct NVRMFlipRequest *f)
+static bool nvAccelIopAsyncStart(void *pipe, IOService *fb, unsigned head, IOSurface *s, const struct NVRMFlipRequest *f, void *txn)
 {
     NVIopAsync *e = &gIopAs[head];
     if (!gIopAsLock) { IOLock *l = IOLockAlloc(); if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gIopAsLock)) IOLockFree(l); }
+    if (gIopRingOn && gIopAsLock) {
+        int maxQ = gIopRingDepth;
+        if (maxQ < 1) maxQ = 1;
+        if (maxQ >= (int)kIopRingCap) maxQ = (int)kIopRingCap - 1;
+        IOLockLock(gIopAsLock);
+        if (!__atomic_load_n(&e->busy, __ATOMIC_ACQUIRE)) {
+            if (!e->call) e->call = thread_call_allocate(nvAccelIopAsyncRun, e);
+            if (!e->call) { IOLockUnlock(gIopAsLock); return false; }
+            ((OSObject *)s)->retain();
+            e->pipe = pipe; e->fb = fb; e->s = s; e->f = *f;
+            __atomic_store_n(&e->curTxn, txn, __ATOMIC_RELEASE);
+            __atomic_store_n(&e->busy, 1, __ATOMIC_RELEASE);
+            IOLockUnlock(gIopAsLock);
+            thread_call_enter(e->call);
+            return true;
+        }
+        if (e->pipe == pipe && e->fb == fb) {
+            if ((int)e->rCount >= maxQ) {
+                uint64_t end = 0; clock_interval_to_deadline((uint32_t)nvAccelFlipWaitUs(fb, e), kMicrosecondScale, &end);
+                while (__atomic_load_n(&e->busy, __ATOMIC_ACQUIRE) && (int)e->rCount >= maxQ && mach_absolute_time() < end)
+                    IOLockSleepDeadline(gIopAsLock, (event_t)&e->rCount, end, THREAD_UNINT);
+            }
+            if (!__atomic_load_n(&e->busy, __ATOMIC_ACQUIRE)) {
+                if (!e->call) e->call = thread_call_allocate(nvAccelIopAsyncRun, e);
+                if (!e->call) { IOLockUnlock(gIopAsLock); return false; }
+                ((OSObject *)s)->retain();
+                e->pipe = pipe; e->fb = fb; e->s = s; e->f = *f;
+                __atomic_store_n(&e->curTxn, txn, __ATOMIC_RELEASE);
+                __atomic_store_n(&e->busy, 1, __ATOMIC_RELEASE);
+                IOLockUnlock(gIopAsLock);
+                thread_call_enter(e->call);
+                return true;
+            }
+            if ((int)e->rCount < maxQ) {
+                const unsigned slot = e->rTail;
+                ((OSObject *)s)->retain();
+                e->ring[slot].txn = txn;
+                e->ring[slot].s = s;
+                e->ring[slot].f = *f;
+                __atomic_store_n(&e->ringTxn[slot], txn, __ATOMIC_RELEASE);
+                e->rTail = (slot + 1) & (kIopRingCap - 1);
+                e->rCount++;
+                IOLockUnlock(gIopAsLock);
+                OSAddAtomic64(1, &gCntIopRingQueued);
+                return true;
+            }
+            // Ring stayed full past one refresh bound: replace the newest queued entry so WindowServer is never wedged.
+            const unsigned prev = (e->rTail + kIopRingCap - 1) & (kIopRingCap - 1);
+            IOSurface *old = e->ring[prev].s;
+            ((OSObject *)s)->retain();
+            e->ring[prev].txn = txn;
+            e->ring[prev].s = s;
+            e->ring[prev].f = *f;
+            __atomic_store_n(&e->ringTxn[prev], txn, __ATOMIC_RELEASE);
+            IOLockUnlock(gIopAsLock);
+            if (old) { OSAddAtomic64(1, &gCntIopAsyncDrop); ((OSObject *)old)->release(); }
+            return true;
+        }
+        IOLockUnlock(gIopAsLock);
+    }
     if (__atomic_load_n(&e->busy, __ATOMIC_ACQUIRE)) {
-        uint64_t end = 0; clock_interval_to_deadline((uint32_t)nvAccelFlipWaitUs(fb), kMicrosecondScale, &end);
+        uint64_t end = 0; clock_interval_to_deadline((uint32_t)nvAccelFlipWaitUs(fb, e), kMicrosecondScale, &end);
         while (__atomic_load_n(&e->busy, __ATOMIC_ACQUIRE) && mach_absolute_time() < end) {
             if (!gIopAsLock) { IOSleep(1); continue; }
-            uint64_t next = 0; clock_interval_to_deadline(250, kMicrosecondScale, &next);
-            if (next > end) next = end;
             IOLockLock(gIopAsLock);
             if (__atomic_load_n(&e->busy, __ATOMIC_ACQUIRE))
-                IOLockSleepDeadline(gIopAsLock, (event_t)&e->busy, next, THREAD_UNINT);
+                IOLockSleepDeadline(gIopAsLock, (event_t)&e->busy, end, THREAD_UNINT);
             IOLockUnlock(gIopAsLock);
         }
     }
     if (__atomic_load_n(&e->busy, __ATOMIC_ACQUIRE) && gIopAsLock) {
-        // Still in flight past the bound: this frame is queued for the worker instead of holding WindowServer any
-        // longer, replacing an older queued frame (that one is the dropped frame the counter names).
         IOLockLock(gIopAsLock);
         if (__atomic_load_n(&e->busy, __ATOMIC_ACQUIRE) && e->pipe == pipe && e->fb == fb) {
             IOSurface *old = e->next;
             ((OSObject *)s)->retain();
             e->next = s;
-            for (unsigned i = 0; i < sizeof *f; i++) ((volatile unsigned char *)&e->nextF)[i] = ((const unsigned char *)f)[i];
+            e->nextF = *f;
             IOLockUnlock(gIopAsLock);
             if (old) { OSAddAtomic64(1, &gCntIopAsyncDrop); ((OSObject *)old)->release(); }
             return true;
@@ -2573,13 +2773,13 @@ static bool nvAccelIopAsyncStart(void *pipe, IOService *fb, unsigned head, IOSur
     if (!e->call) e->call = thread_call_allocate(nvAccelIopAsyncRun, e);
     if (!e->call) return false;
     ((OSObject *)s)->retain();
-    e->pipe = pipe; e->fb = fb; e->s = s;
-    for (unsigned i = 0; i < sizeof *f; i++) ((volatile unsigned char *)&e->f)[i] = ((const unsigned char *)f)[i];
+    e->pipe = pipe; e->fb = fb; e->s = s; e->f = *f;
+    __atomic_store_n(&e->curTxn, txn, __ATOMIC_RELEASE);
     __atomic_store_n(&e->busy, 1, __ATOMIC_RELEASE);
     thread_call_enter(e->call);
     return true;
 }
-static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pipe)
+static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pipe, void *txn)
 {
     if (!gIopFlip || !fb || !s || head >= kNvMaxFB) return false;
     // zero-copy scan-out is an NVIDIA display-engine flip; another vendor's panel (NMIntelFB) always takes the copy
@@ -2628,7 +2828,7 @@ static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pip
     if (!W || !H || P < 4 * W || H * P > bytes) return nvAccelIopFlipNo(6);
     struct NVRMFlipRequest f; nvSVZero(&f, sizeof f);
     f.version = NVRM_FLIP_ABI_VERSION; f.kapiMemory = kmem; f.allocationCookie = vm->fAllocationCookie; f.width = (unsigned)W; f.height = (unsigned)H; f.pitch = (unsigned)P;
-    if (gIopAsync && pipe) return nvAccelIopAsyncStart(pipe, fb, head, s, &f);
+    if (gIopAsync && pipe) return nvAccelIopAsyncStart(pipe, fb, head, s, &f, txn);
     nvSurfWaitReady(s->getSurfaceID());
     const OSSymbol *sym = nvAccelFlipSym();
     IOReturn rr = sym ? fb->callPlatformFunction(sym, false, &f, nullptr, nullptr, nullptr) : kIOReturnNoMemory;

@@ -24,8 +24,25 @@ extern "C" {
 #pragma clang diagnostic pop
 }
 
-static inline void nvu_memset(void *p, int c, size_t n) { __asm__ __volatile__("rep stosb" : "+D"(p), "+c"(n) : "a"(c) : "memory"); }
-static inline void nvu_memcpy(void *d, const void *s, size_t n) { __asm__ __volatile__("rep movsb" : "+D"(d), "+S"(s), "+c"(n) : : "memory"); }
+static inline void nvu_memset(void *p, int c, size_t n)
+{
+    uint8_t *b = (uint8_t *)p;
+    const uint64_t fill = (uint64_t)(uint8_t)c * 0x0101010101010101ULL;
+    size_t q = n >> 3;
+    if (q) __asm__ __volatile__("rep stosq" : "+D"(b), "+c"(q) : "a"(fill) : "memory");
+    size_t r = n & 7;
+    if (r) __asm__ __volatile__("rep stosb" : "+D"(b), "+c"(r) : "a"((uint8_t)c) : "memory");
+}
+static inline void nvu_memcpy(void *d, const void *s, size_t n)
+{
+    uint8_t *dst = (uint8_t *)d;
+    const uint8_t *src = (const uint8_t *)s;
+    size_t q = n >> 3;
+    if (q) __asm__ __volatile__("rep movsq" : "+D"(dst), "+S"(src), "+c"(q) : : "memory");
+    size_t r = n & 7;
+    if (r) __asm__ __volatile__("rep movsb" : "+D"(dst), "+S"(src), "+c"(r) : : "memory");
+}
+extern "C" void nvKmsServiceNonStallInterrupt(void *dataPtr, NvU32 dataU32);
 extern "C" nv_state_t *nv_xnu_gpu_state(void);
 extern "C" void *nv_xnu_gpu_os_device(void);
 
@@ -37,10 +54,16 @@ static thread_call_t gKmsTimerWorker;
 static nvkms_timer_t *gKmsTimerHead, *gKmsTimerTail;
 static bool gKmsTimerWorkerActive = false;
 static SInt64 gKmsTimerDepth, gKmsTimerMaxDepth, gKmsTimerExecuted, gKmsTimerFastEnq;
+static int gKmsFastYield = 1;
+static int gKmsSkipNonStall = 1;
+static volatile SInt64 gKmsNonStallSkipped = 0;
 SYSCTL_QUAD(_debug, OID_AUTO, nvrm_kms_timer_depth, CTLFLAG_RD, &gKmsTimerDepth, "queued NVKMS timers");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrm_kms_timer_max_depth, CTLFLAG_RD, &gKmsTimerMaxDepth, "peak queued NVKMS timers");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrm_kms_timer_executed, CTLFLAG_RD, &gKmsTimerExecuted, "completed NVKMS timer callbacks");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrm_kms_timer_fast, CTLFLAG_RD, &gKmsTimerFastEnq, "immediate NVKMS timers enqueued without a thread_call");
+SYSCTL_INT(_debug, OID_AUTO, nvrm_kms_fast_yield, CTLFLAG_RW | CTLFLAG_LOCKED, &gKmsFastYield, 0, "1 = 25us micro-yield in nvkms_yield/usleep instead of IOSleep(1)/long IODelay");
+SYSCTL_INT(_debug, OID_AUTO, nvrm_kms_skip_nonstall, CTLFLAG_RW | CTLFLAG_LOCKED, &gKmsSkipNonStall, 0, "1 = skip empty nvKmsServiceNonStallInterrupt timers on macOS");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrm_kms_nonstall_skipped, CTLFLAG_RD, (SInt64 *)&gKmsNonStallSkipped, "empty NVKMS non-stall timer wakes skipped");
 static void kms_timer_drain(thread_call_param_t, thread_call_param_t);
 
 // System sleep, the part nvkms_pm_lock does in nvidia-modeset-linux.c. nvkms_xnu_suspend() moves NVKMS to SUSPENDED
@@ -195,6 +218,9 @@ NvBool nvkms_xnu_load(void)
     sysctl_register_oid(&sysctl__debug_nvrm_kms_timer_max_depth);
     sysctl_register_oid(&sysctl__debug_nvrm_kms_timer_executed);
     sysctl_register_oid(&sysctl__debug_nvrm_kms_timer_fast);
+    sysctl_register_oid(&sysctl__debug_nvrm_kms_fast_yield);
+    sysctl_register_oid(&sysctl__debug_nvrm_kms_skip_nonstall);
+    sysctl_register_oid(&sysctl__debug_nvrm_kms_nonstall_skipped);
     kprintf("NVRM-xnu: NVKMS timers use serial ONCE worker; event callbacks ONCE at kernel priority\n");
     nv_gpu_info_t info[1];
     if (nvkms_enumerate_gpus(info) == 1) { nvKmsKapiProbe(&info[0]); kprintf("NVRM-xnu: nvKmsKapiProbe gpu_id 0x%x\n", info[0].gpu_id); }
@@ -309,7 +335,22 @@ void  *nvkms_memmove(void *dest, const void *src, size_t n) { return memmove(des
 int    nvkms_memcmp(const void *s1, const void *s2, size_t n) { return memcmp(s1, s2, n); }
 size_t nvkms_strlen(const char *s) { return strlen(s); }
 int    nvkms_strcmp(const char *s1, const char *s2) { return strcmp(s1, s2); }
-void   nvkms_usleep(NvU64 usec) { if (usec < 1000) IODelay((unsigned)usec); else IOSleep((unsigned)((usec + 999) / 1000)); }
+static int gKmsYieldToken = 0;
+void   nvkms_usleep(NvU64 usec)
+{
+    if (!gKmsFastYield) {
+        if (usec < 1000) IODelay((unsigned)usec);
+        else IOSleep((unsigned)((usec + 999) / 1000));
+        return;
+    }
+    if (usec < 50) {
+        if (usec) IODelay((unsigned)usec);
+        return;
+    }
+    const uint32_t u = usec > 0xffffffffull ? 0xffffffffu : (uint32_t)usec;
+    assert_wait_timeout((event_t)&gKmsYieldToken, THREAD_UNINT, u, NSEC_PER_USEC);
+    (void)thread_block(THREAD_CONTINUE_NULL);
+}
 NvU64  nvkms_get_usec(void) { uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000; }
 // These copy between the kernel and the calling process only, like NVIDIA's own copy_from_user/copy_to_user versions.
 // Was: an address with the top bit set was treated as a kernel pointer and copied with memcpy, so any value a caller
@@ -326,7 +367,12 @@ int nvkms_copyout(NvU64 uaddr, const void *kptr, size_t n)
     if (uaddr >> 63) return -14;
     return copyout(kptr, (user_addr_t)uaddr, n) ? -14 : 0;
 }
-void nvkms_yield(void) { IOSleep(1); }
+void nvkms_yield(void)
+{
+    if (!gKmsFastYield) { IOSleep(1); return; }
+    assert_wait_timeout((event_t)&gKmsYieldToken, THREAD_UNINT, 25, NSEC_PER_USEC);
+    (void)thread_block(THREAD_CONTINUE_NULL);
+}
 void nvkms_dump_stack(void) { kprintf("NVKMS: dump_stack requested\n"); }
 NvBool nvkms_syncpt_op(enum NvKmsSyncPtOp, NvKmsSyncPtOpParams *) { return NV_FALSE; }
 int nvkms_snprintf(char *str, size_t size, const char *format, ...)
@@ -503,6 +549,10 @@ nvkms_timer_handle_t *nvkms_alloc_timer(nvkms_timer_proc_t *proc, void *dataPtr,
 }
 NvBool nvkms_alloc_timer_with_ref_ptr(nvkms_timer_proc_t *proc, struct nvkms_ref_ptr *ref_ptr, NvU32 dataU32, NvU64 usec)
 {
+    if (gKmsSkipNonStall && usec == 0 && proc == nvKmsServiceNonStallInterrupt) {
+        OSAddAtomic64(1, &gKmsNonStallSkipped);
+        return NV_TRUE;
+    }
     return kms_timer_start(proc, ref_ptr, dataU32, NV_TRUE, usec) != NULL;
 }
 void nvkms_free_timer(nvkms_timer_handle_t *handle)

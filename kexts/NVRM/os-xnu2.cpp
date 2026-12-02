@@ -53,8 +53,24 @@ static const char *nv_xnu_fw_path(nv_firmware_type_t t, nv_firmware_chip_family_
 }
 
 #define TRC do { static bool _t = false; if (!_t) { _t = true; kprintf("NVRM-xnu: >%s\n", __func__); } } while (0)
-static inline void nvx2_memset(void *d, int c, size_t n) { __asm__ __volatile__("rep stosb" : "+D"(d), "+c"(n) : "a"(c) : "memory"); }
-static inline void nvx2_memcpy(void *d, const void *s, size_t n) { __asm__ __volatile__("rep movsb" : "+D"(d), "+S"(s), "+c"(n) : : "memory"); }
+static inline void nvx2_memset(void *d, int c, size_t n)
+{
+    uint8_t *b = (uint8_t *)d;
+    const uint64_t fill = (uint64_t)(uint8_t)c * 0x0101010101010101ULL;
+    size_t q = n >> 3;
+    if (q) __asm__ __volatile__("rep stosq" : "+D"(b), "+c"(q) : "a"(fill) : "memory");
+    size_t r = n & 7;
+    if (r) __asm__ __volatile__("rep stosb" : "+D"(b), "+c"(r) : "a"((uint8_t)c) : "memory");
+}
+static inline void nvx2_memcpy(void *d, const void *s, size_t n)
+{
+    uint8_t *dst = (uint8_t *)d;
+    const uint8_t *src = (const uint8_t *)s;
+    size_t q = n >> 3;
+    if (q) __asm__ __volatile__("rep movsq" : "+D"(dst), "+S"(src), "+c"(q) : : "memory");
+    size_t r = n & 7;
+    if (r) __asm__ __volatile__("rep movsb" : "+D"(dst), "+S"(src), "+c"(r) : : "memory");
+}
 
 extern "C" {
 
@@ -1123,11 +1139,14 @@ NV_STATUS NV_API_CALL nv_alloc_pages(nv_state_t *nv, NvU32 page_count, NvU64 pag
     void *va = md->getBytesNoCopy();
     if (zeroed && va) nvx2_memset(va, 0, (size_t)bytes);
     NvU32 n = contiguous ? 1 : page_count;
-    for (NvU32 i = 0; i < n; i++) {
+    for (NvU32 i = 0; i < n; ) {
         IOByteCount len = 0;
         addr64_t phys = md->getPhysicalSegment((IOByteCount)((NvU64)i * PAGE_SIZE), &len, kIOMemoryMapperNone);
         if (phys == 0) { kprintf("NVRM-xnu:   getPhysicalSegment(page %u) FAILED\n", i); md->complete(); md->release(); return NV_ERR_NO_MEMORY; }
-        pte_array[i] = phys;
+        NvU32 span = (len >= PAGE_SIZE) ? (NvU32)(len / PAGE_SIZE) : 1u;
+        if (span > n - i) span = n - i;
+        for (NvU32 k = 0; k < span; k++) pte_array[i + k] = phys + (NvU64)k * PAGE_SIZE;
+        i += span;
     }
     nv_xnu_alloc *a = (nv_xnu_alloc *)kern_os_malloc(sizeof *a);
     if (!a) { md->complete(); md->release(); return NV_ERR_NO_MEMORY; }
@@ -1205,7 +1224,7 @@ void NV_API_CALL nv_free_kernel_mapping(nv_state_t *nv, void *pAllocPrivate, voi
 
 NV_STATUS NV_API_CALL nv_dma_map_alloc(nv_dma_device_t *dev, NvU64 page_count, NvU64 *va_array, NvBool contig, NvBool cache_type, void **priv)
 {
-    kprintf("NVRM-xnu: >nv_dma_map_alloc pages=%llu contig=%u first=0x%llx (identity)\n", page_count, contig, va_array ? va_array[0] : 0);
+    if (nv_xnu_chat()) kprintf("NVRM-xnu: >nv_dma_map_alloc pages=%llu contig=%u first=0x%llx (identity)\n", page_count, contig, va_array ? va_array[0] : 0);
     *priv = NULL; return NV_OK;
 }
 NV_STATUS NV_API_CALL nv_dma_unmap_alloc(nv_dma_device_t *dev, NvU64 page_count, NvU64 *va_array, void **priv) { TRC; return NV_OK; }
@@ -1798,10 +1817,30 @@ void NV_API_CALL nv_free_user_mapping(nv_state_t *nv, void *pAllocPrivate, NvU64
 NV_STATUS NV_API_CALL os_match_mmap_offset(void *pAllocPrivate, NvU64 offset, NvU64 *pPageIndex)
 {
     TRC; nv_xnu_alloc *a = (nv_xnu_alloc *)pAllocPrivate; if (!a) return NV_ERR_OBJECT_NOT_FOUND;
-    for (NvU32 i = 0; i < a->page_count; i++) {
+    if (a->ptes && a->nptes > 0) {
+        if (a->contig) {
+            const NvU64 base = a->ptes[0];
+            if (offset >= base && offset < base + a->bytes && ((offset - base) & PAGE_MASK) == 0) {
+                *pPageIndex = (offset - base) >> PAGE_SHIFT;
+                return NV_OK;
+            }
+        } else {
+            for (NvU32 i = 0; i < a->nptes; i++) {
+                if (a->ptes[i] == offset) { *pPageIndex = i; return NV_OK; }
+            }
+        }
+    }
+    for (NvU32 i = 0; i < a->page_count; ) {
         IOByteCount len = 0;
         addr64_t phys = a->md->getPhysicalSegment((IOByteCount)((NvU64)i * PAGE_SIZE), &len, kIOMemoryMapperNone);
-        if (phys == offset) { *pPageIndex = i; return NV_OK; }
+        if (!phys) break;
+        NvU32 span = (len >= PAGE_SIZE) ? (NvU32)(len / PAGE_SIZE) : 1u;
+        if (span > a->page_count - i) span = a->page_count - i;
+        if (offset >= phys && offset < phys + (NvU64)span * PAGE_SIZE && ((offset - phys) & PAGE_MASK) == 0) {
+            *pPageIndex = i + ((offset - phys) >> PAGE_SHIFT);
+            return NV_OK;
+        }
+        i += span;
     }
     kprintf("NVRM-xnu: os_match_mmap_offset: 0x%llx not in a %u-page alloc\n", offset, a->page_count);
     return NV_ERR_OBJECT_NOT_FOUND;
@@ -1906,15 +1945,23 @@ NV_STATUS NV_API_CALL nv_register_user_pages(nv_state_t *nv, NvU64 page_count, N
         return NV_ERR_INVALID_ARGUMENT;
     }
     const uint64_t lim = (nv_xnu_dma_bits >= 64) ? ~0ULL : ((1ULL << nv_xnu_dma_bits) - 1);
-    for (NvU64 i = 0; i < page_count; i++) {
+    for (NvU64 i = 0; i < page_count; ) {
         IOByteCount len = 0;
         const addr64_t ph = p->md->getPhysicalSegment((IOByteCount)(i * PAGE_SIZE), &len, kIOMemoryMapperNone);
-        if (!ph || (ph & PAGE_MASK) || ph + PAGE_SIZE - 1 > lim) {
+        if (!ph || (ph & PAGE_MASK)) {
             kprintf("NVRM-xnu: nv_register_user_pages page %llu/%llu phys 0x%llx refused (dma bits %u)\n", i, page_count,
                     (unsigned long long)ph, nv_xnu_dma_bits);
             return NV_ERR_INVALID_ADDRESS;
         }
-        phys_addr[i] = ph;
+        NvU64 span = (len >= PAGE_SIZE) ? (NvU64)(len / PAGE_SIZE) : 1ULL;
+        if (span > page_count - i) span = page_count - i;
+        if (ph + span * PAGE_SIZE - 1 > lim) {
+            kprintf("NVRM-xnu: nv_register_user_pages page %llu/%llu phys 0x%llx refused (dma bits %u)\n", i, page_count,
+                    (unsigned long long)ph, nv_xnu_dma_bits);
+            return NV_ERR_INVALID_ADDRESS;
+        }
+        for (NvU64 k = 0; k < span; k++) phys_addr[i + k] = ph + k * PAGE_SIZE;
+        i += span;
     }
     nv_xnu_ureg *r = (nv_xnu_ureg *)kern_os_malloc(sizeof *r);
     if (!r) return NV_ERR_NO_MEMORY;

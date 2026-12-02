@@ -85,8 +85,9 @@ static NV_STATUS _nvrmCopyLocked(OBJGPU *pGpu, NvU32 hClient, NvU32 hMemory, con
         if (st == NV_OK) {
             NvU32 spins = 0;
             while (ceutilsUpdateProgress(pMemoryManager->pCeUtils) < workId) {
-                if (++spins > 200000) { st = NV_ERR_TIMEOUT; break; }
-                osDelayUs(10);
+                if (++spins > 25000) { st = NV_ERR_TIMEOUT; break; }
+                if (spins <= 20) osDelayUs(10);
+                else osSchedule();
             }
         }
         return st;
@@ -105,8 +106,9 @@ static NV_STATUS _nvrmCopyLocked(OBJGPU *pGpu, NvU32 hClient, NvU32 hMemory, con
     if (st == NV_OK) {
         NvU32 spins = 0;
         while (ceutilsUpdateProgress(pMemoryManager->pCeUtils) < p.submittedWorkId) {
-            if (++spins > 200000) { st = NV_ERR_TIMEOUT; break; }
-            osDelayUs(10);
+            if (++spins > 25000) { st = NV_ERR_TIMEOUT; break; }
+            if (spins <= 20) osDelayUs(10);
+            else osSchedule();
         }
     }
     memdescDestroy(pDst);
