@@ -8,6 +8,7 @@
 #include <string.h>
 
 #define NVMTL_IC_SLOTS 1024
+#define NVMTL_IC_BUCKETS 2048
 #define NVMTL_IC_PAYLOAD 160
 #define NVMTL_IC_IMG_PAYLOAD 176
 #define NVMTL_IC_MAX_ALIAS 2
@@ -39,7 +40,61 @@ typedef struct {
     nvmtl_ic_alias alias[NVMTL_IC_MAX_ALIAS];
     int refs, stale; uint64_t idle_since;
 } nvmtl_ic_slot;
-typedef struct { nvmtl_ic_slot s[NVMTL_IC_SLOTS]; size_t total_bytes; } nvmtl_ic;
+typedef struct {
+    nvmtl_ic_slot s[NVMTL_IC_SLOTS];
+    size_t total_bytes;
+    uint16_t sid_head[NVMTL_IC_BUCKETS];
+    uint16_t sid_next[NVMTL_IC_SLOTS];
+    uint16_t id_head[NVMTL_IC_BUCKETS];
+    uint16_t id_next[NVMTL_IC_SLOTS];
+    uint16_t free_next[NVMTL_IC_SLOTS];
+    uint16_t free_head;
+    uint16_t high_water;
+} nvmtl_ic;
+
+static inline uint32_t nvmtl_ic_sid_bucket(uint32_t sid)
+{
+    return (sid * 2654435761u) & (NVMTL_IC_BUCKETS - 1u);
+}
+static inline uint32_t nvmtl_ic_id_bucket(uintptr_t id)
+{
+    return ((uint32_t)((id >> 4) ^ (id >> 20)) * 2654435761u) & (NVMTL_IC_BUCKETS - 1u);
+}
+static inline void nvmtl_ic_link(nvmtl_ic *c, int slot)
+{
+    const uint16_t tag = (uint16_t)(slot + 1);
+    const uint32_t sb = nvmtl_ic_sid_bucket(c->s[slot].sid);
+    c->sid_next[slot] = c->sid_head[sb];
+    c->sid_head[sb] = tag;
+    const uint32_t ib = nvmtl_ic_id_bucket(c->s[slot].id);
+    c->id_next[slot] = c->id_head[ib];
+    c->id_head[ib] = tag;
+}
+static inline void nvmtl_ic_unlink(nvmtl_ic *c, int slot)
+{
+    const uint16_t tag = (uint16_t)(slot + 1);
+    const uint32_t sb = nvmtl_ic_sid_bucket(c->s[slot].sid);
+    uint16_t *p = &c->sid_head[sb];
+    while (*p) {
+        if (*p == tag) { *p = c->sid_next[slot]; break; }
+        p = &c->sid_next[*p - 1];
+    }
+    c->sid_next[slot] = 0;
+    const uint32_t ib = nvmtl_ic_id_bucket(c->s[slot].id);
+    p = &c->id_head[ib];
+    while (*p) {
+        if (*p == tag) { *p = c->id_next[slot]; break; }
+        p = &c->id_next[*p - 1];
+    }
+    c->id_next[slot] = 0;
+}
+static inline void nvmtl_ic_free_slot(nvmtl_ic *c, int slot)
+{
+    nvmtl_ic_unlink(c, slot);
+    memset(&c->s[slot], 0, sizeof c->s[slot]);
+    c->free_next[slot] = c->free_head;
+    c->free_head = (uint16_t)(slot + 1);
+}
 
 static inline void nvmtl_ic_fill_gone(nvmtl_ic_gone *g, const nvmtl_ic_slot *e)
 {
@@ -53,8 +108,8 @@ static inline void nvmtl_ic_fill_gone(nvmtl_ic_gone *g, const nvmtl_ic_slot *e)
 
 static inline int nvmtl_ic_acquire(nvmtl_ic *c, uint32_t sid, size_t need, size_t alloc_size, void *payload, size_t n)
 {
-    for (int i = 0; i < NVMTL_IC_SLOTS; i++) {
-        nvmtl_ic_slot *e = &c->s[i];
+    for (uint16_t tag = c->sid_head[nvmtl_ic_sid_bucket(sid)]; tag; tag = c->sid_next[tag - 1]) {
+        nvmtl_ic_slot *e = &c->s[tag - 1];
         if (!e->id || e->sid != sid || e->stale) continue;
         if (e->alloc_size != alloc_size || e->need < need) continue;
         e->refs++; memcpy(payload, e->payload, n < NVMTL_IC_PAYLOAD ? n : NVMTL_IC_PAYLOAD);
@@ -69,8 +124,8 @@ static inline int nvmtl_ic_acquire_ex(nvmtl_ic *c, uint32_t sid, size_t need, si
                                       uint32_t seed, int *tag_ok, void **mon_out)
 {
     *got_img = 0; *tag_ok = 0; if (mon_out) *mon_out = NULL;
-    for (int i = 0; i < NVMTL_IC_SLOTS; i++) {
-        nvmtl_ic_slot *e = &c->s[i];
+    for (uint16_t tag = c->sid_head[nvmtl_ic_sid_bucket(sid)]; tag; tag = c->sid_next[tag - 1]) {
+        nvmtl_ic_slot *e = &c->s[tag - 1];
         if (!e->id || e->sid != sid || e->stale) continue;
         if (e->alloc_size != alloc_size || e->need < need) continue;
         e->refs++;
@@ -95,8 +150,8 @@ static inline int nvmtl_ic_acquire_ex(nvmtl_ic *c, uint32_t sid, size_t need, si
 
 static inline void nvmtl_ic_set_tag(nvmtl_ic *c, uint32_t sid, uint32_t seed, int is_current)
 {
-    for (int i = 0; i < NVMTL_IC_SLOTS; i++) {
-        nvmtl_ic_slot *e = &c->s[i];
+    for (uint16_t tag = c->sid_head[nvmtl_ic_sid_bucket(sid)]; tag; tag = c->sid_next[tag - 1]) {
+        nvmtl_ic_slot *e = &c->s[tag - 1];
         if (e->id && e->sid == sid && !e->stale) {
             e->vram_tag_seed = seed;
             e->vram_tag_valid = is_current ? 1 : 2;
@@ -109,27 +164,34 @@ static inline int nvmtl_ic_insert(nvmtl_ic *c, uint32_t sid, size_t need, size_t
 {
     int slot = -1; *evicted_id = 0; memset(evicted, 0, sizeof *evicted);
     if (!id) return 0;
-    for (int i = 0; i < NVMTL_IC_SLOTS && slot < 0; i++) if (!c->s[i].id) slot = i;
-    if (slot < 0) {
+    if (c->free_head) {
+        slot = (int)(c->free_head - 1);
+        c->free_head = c->free_next[slot];
+        c->free_next[slot] = 0;
+    } else if (c->high_water < NVMTL_IC_SLOTS) {
+        slot = (int)(c->high_water++);
+    } else {
         uint64_t oldest = UINT64_MAX;
         for (int i = 0; i < NVMTL_IC_SLOTS; i++) if (!c->s[i].refs && c->s[i].idle_since < oldest) { oldest = c->s[i].idle_since; slot = i; }
         if (slot < 0) return 0;
         *evicted_id = c->s[slot].id;
         nvmtl_ic_fill_gone(evicted, &c->s[slot]);
         c->total_bytes = c->total_bytes >= c->s[slot].need ? c->total_bytes - c->s[slot].need : 0;
+        nvmtl_ic_unlink(c, slot);
     }
     nvmtl_ic_slot *e = &c->s[slot];
     memset(e, 0, sizeof *e);
     e->sid = sid; e->need = need; e->alloc_size = alloc_size; e->surf = surf; e->id = id; e->refs = 1;
     memcpy(e->payload, payload, n < NVMTL_IC_PAYLOAD ? n : NVMTL_IC_PAYLOAD);
     c->total_bytes += need;
+    nvmtl_ic_link(c, slot);
     return 1;
 }
 
 static inline void nvmtl_ic_set_monitor(nvmtl_ic *c, uintptr_t id, void *monitor)
 {
-    for (int i = 0; i < NVMTL_IC_SLOTS; i++) {
-        if (c->s[i].id == id) { c->s[i].monitor = monitor; return; }
+    for (uint16_t tag = c->id_head[nvmtl_ic_id_bucket(id)]; tag; tag = c->id_next[tag - 1]) {
+        if (c->s[tag - 1].id == id) { c->s[tag - 1].monitor = monitor; return; }
     }
 }
 
@@ -139,7 +201,8 @@ static inline int nvmtl_ic_release_ex(nvmtl_ic *c, uintptr_t id, uint64_t now,
 {
     memset(gone, 0, sizeof *gone);
     if (parked_img) *parked_img = 0;
-    for (int i = 0; i < NVMTL_IC_SLOTS; i++) {
+    for (uint16_t tag = c->id_head[nvmtl_ic_id_bucket(id)]; tag; tag = c->id_next[tag - 1]) {
+        const int i = (int)(tag - 1);
         nvmtl_ic_slot *e = &c->s[i];
         if (!e->id || e->id != id) continue;
         if (!e->stale && img_in && img_n <= NVMTL_IC_IMG_PAYLOAD && e->alias_n < NVMTL_IC_MAX_ALIAS) {
@@ -154,7 +217,7 @@ static inline int nvmtl_ic_release_ex(nvmtl_ic *c, uintptr_t id, uint64_t now,
         if (!e->stale) return 1;
         c->total_bytes = c->total_bytes >= e->need ? c->total_bytes - e->need : 0;
         nvmtl_ic_fill_gone(gone, e);
-        memset(e, 0, sizeof *e);
+        nvmtl_ic_free_slot(c, i);
         return 2;
     }
     return 0;
@@ -168,13 +231,14 @@ static inline int nvmtl_ic_release(nvmtl_ic *c, uintptr_t id, uint64_t now, nvmt
 static inline int nvmtl_ic_expire(nvmtl_ic *c, uint64_t now, uint64_t idle_ns, int all, nvmtl_ic_gone *out, int max)
 {
     int n = 0;
-    for (int i = 0; i < NVMTL_IC_SLOTS && n < max; i++) {
+    const int hw = (int)c->high_water;
+    for (int i = 0; i < hw && n < max; i++) {
         nvmtl_ic_slot *e = &c->s[i];
         if (!e->id || e->refs) continue;
         if (!(all || e->stale || (now >= e->idle_since && now - e->idle_since > idle_ns))) continue;
         c->total_bytes = c->total_bytes >= e->need ? c->total_bytes - e->need : 0;
         nvmtl_ic_fill_gone(&out[n++], e);
-        memset(e, 0, sizeof *e);
+        nvmtl_ic_free_slot(c, i);
     }
     return n;
 }
@@ -182,10 +246,11 @@ static inline int nvmtl_ic_expire(nvmtl_ic *c, uint64_t now, uint64_t idle_ns, i
 static inline int nvmtl_ic_evict_budget(nvmtl_ic *c, size_t max_total_bytes, nvmtl_ic_gone *out, int max)
 {
     int n = 0;
+    const int hw = (int)c->high_water;
     while (c->total_bytes > max_total_bytes && n < max) {
         int pick = -1;
         uint64_t oldest = UINT64_MAX;
-        for (int i = 0; i < NVMTL_IC_SLOTS; i++) {
+        for (int i = 0; i < hw; i++) {
             nvmtl_ic_slot *e = &c->s[i];
             if (!e->id || e->refs) continue;
             if (e->stale) { pick = i; break; }
@@ -195,7 +260,7 @@ static inline int nvmtl_ic_evict_budget(nvmtl_ic *c, size_t max_total_bytes, nvm
         nvmtl_ic_slot *e = &c->s[pick];
         c->total_bytes = c->total_bytes >= e->need ? c->total_bytes - e->need : 0;
         nvmtl_ic_fill_gone(&out[n++], e);
-        memset(e, 0, sizeof *e);
+        nvmtl_ic_free_slot(c, pick);
     }
     return n;
 }

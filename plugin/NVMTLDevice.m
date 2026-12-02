@@ -1622,7 +1622,7 @@ static uint64_t nvmtl_ic_idle_ns(void) {
     static uint64_t v; static dispatch_once_t o;
     dispatch_once(&o, ^{
         const char *pn = getprogname();
-        const uint64_t def_ms = (pn && strcmp(pn, "WindowServer") == 0) ? 8000 : 750;
+        const uint64_t def_ms = (pn && strcmp(pn, "WindowServer") == 0) ? 30000 : 750;
         v = nvmtl_ic_env_u64("NVMTL_SURF_IMPORT_CACHE_IDLE_MS", def_ms) * 1000000ull;
     });
     return v;
@@ -1757,10 +1757,6 @@ static __attribute__((noinline)) int nvmtl_ic_get_ex(IOSurfaceRef surf, size_t n
     if (hit && mon_out && mon_raw) *mon_out = (__bridge id)mon_raw;
     os_unfair_lock_unlock(&g_ic_lock);
     if (hit) { if (*got_img) { img_out->hz_ut = 0; img_out->hz_surf_id = 0; } atomic_fetch_add(&gProbeIcHit2, 1); return 0; }
-    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    uint64_t next_exp = atomic_load_explicit(&g_ic_next_expire, memory_order_relaxed);
-    if (now >= next_exp && atomic_compare_exchange_strong(&g_ic_next_expire, &next_exp, now + 250000000ull))
-        nvmtl_ic_expire_now();
     { const uint64_t _t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
       if (nvmtl_vk_surface_vram(sid, 0, need, out)) return -1;
       atomic_fetch_add(&gProbeIcMiss2, 1);
@@ -1776,6 +1772,7 @@ static int nvmtl_ic_put_ex(nvk_buffer *b, uint32_t w, uint32_t h, uint32_t vkf, 
 {
     nvmtl_ic_gone gone = {0};
     int parked = 0;
+    if (img && img->up_token) nvmtl_vk_image_upload_poll(img);
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     os_unfair_lock_lock(&g_ic_lock);
     const int r = nvmtl_ic_release_ex(&g_ic, (uintptr_t)b->buf, now, w, h, vkf, a8, stex, row,
@@ -1786,7 +1783,7 @@ static int nvmtl_ic_put_ex(nvk_buffer *b, uint32_t w, uint32_t h, uint32_t vkf, 
     if (r == 2) nvmtl_ic_destroy_all(&gone, 1);
     if (r) memset(b, 0, sizeof *b);
     uint64_t next_exp = atomic_load_explicit(&g_ic_next_expire, memory_order_relaxed);
-    if (now >= next_exp && atomic_compare_exchange_strong(&g_ic_next_expire, &next_exp, now + 500000000ull))
+    if (now >= next_exp && atomic_compare_exchange_strong(&g_ic_next_expire, &next_exp, now + 2000000000ull))
         nvmtl_ic_expire_now();
     return r != 0;
 }

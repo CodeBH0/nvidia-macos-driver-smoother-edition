@@ -752,6 +752,7 @@ static void nvmtl_hz_pass_exit(nvk_cmdbuf *c)
 }
 static void nvmtl_hz_begin_rendering(nvk_cmdbuf *c, const nvk_pass *ps, const nvk_pipeline *p, uint32_t ncol, const uint32_t *cf)
 {
+    if (c->dead) return;
     VkRenderingAttachmentInfo col[NVMTL_NCOL]; memset(col, 0, sizeof col);
     const VkImageLayout cl = nvmtl_fbfetch_on() && ncol ? VK_IMAGE_LAYOUT_GENERAL : nvmtl_image_access_layout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     for (uint32_t i = 0; i < ncol; i++) {

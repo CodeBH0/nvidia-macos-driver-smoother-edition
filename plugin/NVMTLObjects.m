@@ -1958,9 +1958,20 @@ static unsigned long long g_surfin_plane_skip;
 // so the default path never touches the surface's attachments.
 static uint64_t nvmtl_host_pages_cookie(IOSurfaceRef s)
 {
-    static int on = -1;
-    if (on < 0) { const char *e = getenv("NVMTL_HOST_PAGES_SHARE"); on = e && e[0] == '1'; }
+    static int env_set = -1, env_val = 0;
+    if (env_set < 0) {
+        const char *e = getenv("NVMTL_HOST_PAGES_SHARE");
+        if (e) { env_set = 1; env_val = e[0] == '1'; }
+        else { env_set = 0; env_val = 0; }
+    }
+    const int on = env_set ? env_val : nvmtl_vk_asyncup_on();
     return on ? nvmtl_plane_cookie(s, YES) : 0;
+}
+static void nvmtl_asyncup_surf_done(void *s) {
+    if (!s) return;
+    IOSurfaceRef surf = (IOSurfaceRef)s;
+    IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
+    CFRelease(surf);
 }
 static void nvmtl_surface_in_body(__unsafe_unretained NVMTLTexture *self, BOOL skipBusy) {
     if (self->_y422Surf) { [self nvmtlY422SurfaceIn]; return; }
@@ -1999,7 +2010,18 @@ static void nvmtl_surface_in_body(__unsafe_unretained NVMTLTexture *self, BOOL s
     void *base = IOSurfaceGetBaseAddressOfPlane(r->_surf, (uint32_t)r->_plane);
     size_t row = IOSurfaceGetBytesPerRowOfPlane(r->_surf, (uint32_t)r->_plane);
     int rc = -1;
-    if (base && row && nvmtl_surfin_import((size_t)r->_i.h * row)) {
+    const size_t surfBytes = (size_t)r->_i.h * row;
+    if (base && row && nvmtl_vk_asyncup_on() && surfBytes >= (256u * 1024u) && nvmtl_surfin_import(surfBytes)) {
+        const size_t off = (size_t)((uint8_t *)base - (uint8_t *)IOSurfaceGetBaseAddress(r->_surf));
+        if (IOSurfaceLock(r->_surf, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess) {
+            CFRetain(r->_surf);
+            nvmtl_vk_host_pages_key((uint32_t)IOSurfaceGetID(r->_surf), nvmtl_host_pages_cookie(r->_surf));
+            rc = nvmtl_vk_image_write_host_async(r->_q, &r->_i, base, row, IOSurfaceGetAllocSize(r->_surf) - off,
+                                                 (void *)r->_surf, nvmtl_asyncup_surf_done);
+            nvmtl_vk_host_pages_key(0, 0);
+            if (rc) nvmtl_asyncup_surf_done((void *)r->_surf);
+        }
+    } else if (base && row && !nvmtl_vk_asyncup_on() && nvmtl_surfin_import(surfBytes)) {
         const size_t off = (size_t)((uint8_t *)base - (uint8_t *)IOSurfaceGetBaseAddress(r->_surf));
         nvmtl_vk_host_pages_key((uint32_t)IOSurfaceGetID(r->_surf), nvmtl_host_pages_cookie(r->_surf));
         rc = nvmtl_vk_image_write_host(r->_q, &r->_i, base, row, IOSurfaceGetAllocSize(r->_surf) - off, &r->_hostPages);
@@ -2078,7 +2100,7 @@ static void nvmtl_wsdc_put(uint32_t sid, uint32_t seed, size_t alloc_size, uint6
     const uint32_t sid = wsdc ? (uint32_t)IOSurfaceGetID(r->_surf) : 0u;
     const size_t asz = wsdc ? IOSurfaceGetAllocSize(r->_surf) : 0u;
     const uint64_t now_dc = wsdc ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ull;
-    if (dirtied && wsdc) {
+    if (wsdc) {
         const uint32_t curSeed = IOSurfaceGetSeed(r->_surf);
         if (nvmtl_wsdc_hit(sid, curSeed, asz, now_dc)) {
             r->_surfSeed = curSeed; r->_surfSynced = YES;
@@ -4256,7 +4278,7 @@ static nvk_cmdbuf *nvmtl_hz_blit_open(NVMTLCommandBuffer *cb, id src, id dst) {
     const int cr = nvmtl_vk_fetch_copy(&_cb->_c, &_pass, p->fetch_copy);
     _begun = NO; _pass.load = (_pass.load & ~NVMTL_DISCARD_ALL) | keep; _load = (_load & ~NVMTL_DISCARD_ALL) | keep; _visPending = visibility;
     NVMTLRenderPipelineState *resume = _ps;
-    if (resume) [self setRenderPipelineState:resume];
+    if (resume) { [self setRenderPipelineState:resume]; if (!_begun) [self nvmtlBeginPassNow]; }
     if (!_begun) { nvlog("encoder: the render pass could not RESUME after a fetch copy - the rest of this encoder is not drawn"); return NO; }
     if (cr) { static _Atomic unsigned said; if (atomic_fetch_add(&said, 1) < 4) nvlog("encoder: a fetch copy failed - the draw is skipped"); return NO; }
     return YES;
@@ -4274,7 +4296,7 @@ static nvk_cmdbuf *nvmtl_hz_blit_open(NVMTLCommandBuffer *cb, id src, id dst) {
     _begun = NO; _pass.load = (_pass.load & ~NVMTL_DISCARD_ALL) | keep; _load = (_load & ~NVMTL_DISCARD_ALL) | keep; _visPending = visibility;
     nvmtl_vk_barrier_site(NVMTL_BARS_HAZARD_RESTART); nvmtl_hz_restart_barrier(&_cb->_c, (forceFull || fullBarrier) ? 1 : 0);
     NVMTLRenderPipelineState *p = _ps;
-    if (p) [self setRenderPipelineState:p];
+    if (p) { [self setRenderPipelineState:p]; if (!_begun) [self nvmtlBeginPassNow]; }
 }
 - (void)nvmtlHzRestart:(BOOL)forceFull {
     [self nvmtlHzRestart:forceFull fullBarrier:forceFull];
@@ -4962,6 +4984,37 @@ static inline int nvmtl_colour_twin_needed(__unsafe_unretained NVMTLRenderPipeli
     }
     return 0;
 }
+- (BOOL)nvmtlBeginPassNow {
+    if (_begun) return YES;
+    if (!_ps || _refused) return NO;
+    __unsafe_unretained NVMTLRenderPipelineState *p = _ps;
+    _cb->_c.hz_force_full = _hzFull; _cb->_c.hz_att_skip = _hzAttSkip;
+    _cb->_c.skip_def_vp = _hasVP ? 1 : 0; _cb->_c.skip_def_sc = _hasSC ? 1 : 0;
+    if (nvmtl_vk_cmd_begin_pass(&_cb->_c, &_pass, &p->_p)) {
+        nvlog("encoder: begin render FAILED — nothing is recorded for this pipeline");
+        if (_pass.sample_pattern.count) [self nvmtlSamplePositionError:@"sample positions: cannot begin requested render pass"];
+        return NO;
+    }
+    _begun = YES; [self nvmtlBeginVisibility]; _passFmt = p->_p.cfmt; _passDepth = p->_p.has_depth; _passSamples = p->_p.samples; nvmtl_vk_pipeline_sig(&p->_p, &_passSig);
+    if (_resolve) { NVMTLTexture *rs = _resolve->_parent ? _resolve->_parent : _resolve; if (rs->_surf) nvmtl_surf_dirty(_cb, rs); }
+    nvmtl_vk_cmd_set_cull(&_cb->_c, _cull);
+    if (_hasVP) nvmtl_vk_cmd_set_viewport(&_cb->_c, _vp[0], _vp[1], _vp[2], _vp[3], _vp[4], _vp[5]);
+    if (_hasSC) nvmtl_vk_cmd_set_scissor(&_cb->_c, (int32_t)_sc[0], (int32_t)_sc[1], _sc[2], _sc[3]);
+    [self nvmtlApplyDepthStencil];
+    return YES;
+}
+- (BOOL)nvmtlEnsurePassBegun {
+    if (_begun) return YES;
+    if (!_ps || _refused) return NO;
+    if (_psFnFor != _ps) {
+        _psFnFor = _ps;
+        _psVF = (NVMTLFunction *)_ps->_descriptor.vertexFunction;
+        _psFF = (NVMTLFunction *)_ps->_descriptor.fragmentFunction;
+    }
+    nvmtl_bind_embedded(_cb, NVMTL_SET_VERTEX,   _psVF, _vbufAt, _vbufOff);
+    nvmtl_bind_embedded(_cb, NVMTL_SET_FRAGMENT, _psFF, _fbufAt, _fbufOff);
+    return [self nvmtlBeginPassNow];
+}
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)ps {
     NVMTLRenderPipelineState *twinHold = nil;
     __unsafe_unretained NVMTLRenderPipelineState *p = (NVMTLRenderPipelineState *)ps;
@@ -5038,18 +5091,9 @@ static inline int nvmtl_colour_twin_needed(__unsafe_unretained NVMTLRenderPipeli
     if (nvmtl_hz_mode()) nvmtl_hz_render_writes(_cb, p);
     if (!_begun) {
         if (_refused) return;
-        _cb->_c.hz_force_full = _hzFull; _cb->_c.hz_att_skip = _hzAttSkip;
-        _cb->_c.skip_def_vp = _hasVP ? 1 : 0; _cb->_c.skip_def_sc = _hasSC ? 1 : 0;
-        if (nvmtl_vk_cmd_begin_pass(&_cb->_c, &_pass, &p->_p)) {
-            nvlog("encoder: begin render FAILED — nothing is recorded for this pipeline");
-            if (_pass.sample_pattern.count) [self nvmtlSamplePositionError:@"sample positions: cannot begin requested render pass"];
-            return; }
-        _begun = YES; [self nvmtlBeginVisibility]; _passFmt = p->_p.cfmt; _passDepth = p->_p.has_depth; _passSamples = p->_p.samples; nvmtl_vk_pipeline_sig(&p->_p, &_passSig);
-        if (_resolve) { NVMTLTexture *rs = _resolve->_parent ? _resolve->_parent : _resolve; if (rs->_surf) nvmtl_surf_dirty(_cb, rs); }
-        nvmtl_vk_cmd_set_cull(&_cb->_c, _cull);
-        if (_hasVP) nvmtl_vk_cmd_set_viewport(&_cb->_c, _vp[0], _vp[1], _vp[2], _vp[3], _vp[4], _vp[5]);
-        if (_hasSC) nvmtl_vk_cmd_set_scissor(&_cb->_c, (int32_t)_sc[0], (int32_t)_sc[1], _sc[2], _sc[3]);
-        [self nvmtlApplyDepthStencil];
+        if (nvmtl_vk_lazypass_on() && !_visPending && !_pass.sample_pattern.count && !p->_p.fetch_mask && !_cb->_c.pt_open)
+            return;
+        if (![self nvmtlBeginPassNow]) return;
     } else if (!nvmtl_vk_pipeline_compatible(&_passSig, &p->_p)) {
         static int said; if (said++ < 8) nvlog("G12 setRenderPipelineState: pipeline (fmt %u depth %d) does NOT match the pass in progress "
             "(fmt %u depth %d) — NOT bound, the earlier pipeline keeps drawing", p->_p.cfmt, p->_p.has_depth, _passFmt, _passDepth);
@@ -5220,7 +5264,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
 }
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count
          instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)baseInstance {
-    if (!_begun) { nvlog("encoder: draw with no pipeline set"); return; }
+    if (![self nvmtlEnsurePassBegun]) { nvlog("encoder: draw with no pipeline set"); return; }
     if (![self nvmtlBindSamplerPipeline]) return;
     nvtrace("DRAW type %u | vs %s | fs %s | blend %s", (unsigned)type, _ps ? _ps->_vname.UTF8String : "-", _ps ? _ps->_fname.UTF8String : "-", _ps ? _ps->_blend.UTF8String : "-");
     if (nvmtl_trace_on()) { char bufs_[600]; nvmtl_vk_trace_buffers(&_cb->_c, bufs_, sizeof bufs_); nvtrace("  BUFS%s", bufs_); }
@@ -5266,8 +5310,8 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
 - (void)nvmtlPatches:(NSUInteger)n start:(NSUInteger)start count:(NSUInteger)count pib:(id<MTLBuffer>)pib pibOff:(NSUInteger)pibOff
                 cpib:(id<MTLBuffer>)cpib cpibOff:(NSUInteger)cpibOff indexed:(BOOL)indexed instances:(NSUInteger)instances
                 base:(NSUInteger)base indirect:(id<MTLBuffer>)ind indOff:(NSUInteger)indOff {
-    if (!_begun) { nvlog("encoder: patch draw with no pipeline set"); return; }
     [self nvmtlHzForceFull];
+    if (![self nvmtlEnsurePassBegun]) { nvlog("encoder: patch draw with no pipeline set"); return; }
     if (!_ps || !_ps->_p.tess) { nvlog("tess draw: the pipeline (%s) has no post-tessellation vertex function — NOT drawn", _ps ? _ps->_vname.UTF8String : "-"); return; }
     if (n != _ps->_p.tess_n) { nvlog("tess draw: %lu control points per patch, %s takes %u — NOT drawn", (unsigned long)n, _ps->_vname.UTF8String ?: "?", _ps->_p.tess_n); return; }
     if (!_tfb) { nvlog("tess draw: no tessellation factor buffer is set — NOT drawn"); return; }
@@ -5634,11 +5678,11 @@ static NVMTLBuffer *nvmtl_icb_scratch(uint32_t slots) {
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexCount:(NSUInteger)count indexType:(MTLIndexType)it
                   indexBuffer:(id<MTLBuffer>)ib indexBufferOffset:(NSUInteger)off
                 instanceCount:(NSUInteger)instances baseVertex:(NSInteger)baseVertex baseInstance:(NSUInteger)baseInstance {
-    if (!_begun) { nvlog("drawIndexedPrimitives with no pipeline set"); return; }
     __unsafe_unretained NVMTLBuffer *b = (NVMTLBuffer *)ib;
     if (!b) { nvlog("drawIndexedPrimitives with no index buffer"); return; }
     nvmtl_retain_resource(_cb, b);
     if (nvmtl_hz_mode() && !nvmtl_hz_untracked_buf(b)) nvmtl_hz_declare_buffer(&_cb->_c, &b->_b, 0, 1);
+    if (![self nvmtlEnsurePassBegun]) { nvlog("drawIndexedPrimitives with no pipeline set"); return; }
     if (![self nvmtlBindSamplerPipeline]) return;
     nvtrace("DRAW type %u | vs %s | fs %s | blend %s", (unsigned)type, _ps ? _ps->_vname.UTF8String : "-", _ps ? _ps->_fname.UTF8String : "-", _ps ? _ps->_blend.UTF8String : "-");
     if (nvmtl_trace_on()) { char bufs_[600]; nvmtl_vk_trace_buffers(&_cb->_c, bufs_, sizeof bufs_); nvtrace("  BUFS%s", bufs_); }
@@ -5784,7 +5828,7 @@ static NVMTLBuffer *nvmtl_icb_scratch(uint32_t slots) {
     if (!nb) { nvlog("drawPrimitives:indirectBuffer: nil"); return; }
     [self nvmtlHzForceFull];
     nvmtl_retain_resource(_cb, nb);
-    if (!_begun) { nvlog("drawPrimitives:indirectBuffer: no render pass"); return; }
+    if (![self nvmtlEnsurePassBegun]) { nvlog("drawPrimitives:indirectBuffer: no render pass"); return; }
     if (![self nvmtlBindSamplerPipeline]) return;
     nvtrace("DRAW type %u | vs %s | fs %s | blend %s", (unsigned)type, _ps ? _ps->_vname.UTF8String : "-", _ps ? _ps->_fname.UTF8String : "-", _ps ? _ps->_blend.UTF8String : "-");
     if (nvmtl_trace_on()) { char bufs_[600]; nvmtl_vk_trace_buffers(&_cb->_c, bufs_, sizeof bufs_); nvtrace("  BUFS%s", bufs_); }
@@ -5799,7 +5843,7 @@ static NVMTLBuffer *nvmtl_icb_scratch(uint32_t slots) {
     [self nvmtlHzForceFull];
     nvmtl_retain_resource(_cb, ni);
     nvmtl_retain_resource(_cb, nb);
-    if (!_begun) { nvlog("drawIndexedPrimitives:indirectBuffer: no render pass"); return; }
+    if (![self nvmtlEnsurePassBegun]) { nvlog("drawIndexedPrimitives:indirectBuffer: no render pass"); return; }
     if (![self nvmtlBindSamplerPipeline]) return;
     nvtrace("DRAW type %u | vs %s | fs %s | blend %s", (unsigned)type, _ps ? _ps->_vname.UTF8String : "-", _ps ? _ps->_fname.UTF8String : "-", _ps ? _ps->_blend.UTF8String : "-");
     if (nvmtl_trace_on()) { char bufs_[600]; nvmtl_vk_trace_buffers(&_cb->_c, bufs_, sizeof bufs_); nvtrace("  BUFS%s", bufs_); }
@@ -6021,7 +6065,7 @@ NVMTL_MESH_BINDERS(Object, YES, NO)
     [self drawPrimitives:pt indirectBuffer:(id<MTLBuffer>)sb indirectBufferOffset:16];
 }
 - (void)drawMeshThreadgroups:(MTLSize)g threadsPerObjectThreadgroup:(MTLSize)ot threadsPerMeshThreadgroup:(MTLSize)mt {
-    if (!_begun || !_ps) { nvlog("mesh: draw with no pipeline set"); return; }
+    if (![self nvmtlEnsurePassBegun] || !_ps) { nvlog("mesh: draw with no pipeline set"); return; }
     NVMTLMeshInfo *mi = objc_getAssociatedObject(_ps, &kNVMTLMeshInfo);
     if (!mi) { nvlog("mesh: drawMeshThreadgroups with a pipeline that has no mesh stage (%s) - NOT drawn", _ps->_fname.UTF8String); return; }
     if (mi->_o) { [self nvmtlMeshObjectDraw:g object:ot mesh:mt info:mi]; return; }
@@ -6060,7 +6104,7 @@ NVMTL_MESH_BINDERS(Object, YES, NO)
 }
 - (void)drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)b indirectBufferOffset:(NSUInteger)off
     threadsPerObjectThreadgroup:(MTLSize)ot threadsPerMeshThreadgroup:(MTLSize)mt {
-    if (!_begun || !_ps) { nvlog("mesh: indirect draw with no pipeline set"); return; }
+    if (![self nvmtlEnsurePassBegun] || !_ps) { nvlog("mesh: indirect draw with no pipeline set"); return; }
     NVMTLMeshInfo *mi = objc_getAssociatedObject(_ps, &kNVMTLMeshInfo);
     if (!mi) { nvlog("mesh: drawMeshThreadgroupsWithIndirectBuffer: with a pipeline that has no mesh stage (%s) - NOT drawn", _ps->_fname.UTF8String); return; }
     static int told42c;
@@ -8213,7 +8257,7 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
     { extern _Atomic uint64_t gProbeEnc; atomic_fetch_add(&gProbeEnc, 1); }
     nvmtl_g79_flush(self);
     NVMTLRenderCommandEncoder *e = [NVMTLRenderCommandEncoder new];
-    _nEnc++;
+    if (++_nEnc == 60u) nvmtl_vk_boost_note_work(_nEnc);
     e->_cb = self;
     MTLRenderPassColorAttachmentDescriptor *ca0 = d.colorAttachments[0];
     __unsafe_unretained NVMTLTexture *t0 = (NVMTLTexture *)ca0.texture;
@@ -8521,6 +8565,7 @@ static __attribute__((noinline)) BOOL nvmtl_caller_is_ca_set_surface_finish(void
 }
 - (void)commit {
     nvmtl_trace_poll();
+    if (_nEnc) nvmtl_vk_boost_note_work(_nEnc);
     if (nvmtl_cbt_on() && !_cbtCommit) _cbtCommit = nvmtl_cbt_now();
     [self nvmtlSubmitWithEvents];
     // NVMTL_DEBUG_WAIT_EACH=1: every command buffer is waited for and its completion traced, so a GPU hang is pinned to

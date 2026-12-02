@@ -198,7 +198,7 @@ static int nvmtl_wsdc_hit(uint32_t sid, uint32_t seed, size_t alloc_size, uint64
     for (uint32_t p = 0; p < 4; p++) {
         nvmtl_wsdc_ent *e = &g_wsdc[(h + p) & (NVMTL_WSDC_N - 1u)];
         if (e->sid == sid) {
-            int ok = (e->seed == seed && e->alloc_size == alloc_size && now >= e->stamp_ns && (now - e->stamp_ns) < 5000000000ull);
+            int ok = (e->seed == seed && e->alloc_size == alloc_size && now >= e->stamp_ns && (now - e->stamp_ns) < 30000000000ull);
             os_unfair_lock_unlock(&g_wsdc_lock);
             return ok;
         }
@@ -260,6 +260,34 @@ static BOOL nvmtl_ws_publish_settled(NSArray *settled, NVMTLCommandBuffer *cb) {
 // (nvmtl_surface_register_writes): a record stamped before the move matched nothing, every frame's read of the surface
 // still in flight took the CPU path (page-off, wait, 8 MB upload) on the compositor's thread, and a 144 Hz desktop ran
 // at 90 frames a second.
+static void nvmtl_ws_dirty_async(NVMTLTexture *t, uint32_t sid, uint32_t plane, size_t asz) {
+    static dispatch_queue_t q; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        q = dispatch_queue_create("nvmtl.ws-dirty", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+    });
+    dispatch_async(q, ^{
+        if (!t || !t->_surf || !t->_vramOn) return;
+        if (nvmtl_vk_surface_dirty(sid, plane) != 0) return;
+        const uint32_t newSeed = IOSurfaceGetSeed(t->_surf);
+        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (plane == 0) nvmtl_wsdc_put(sid, newSeed, asz, now);
+        @synchronized (nvmtl_surface_sync(t)) {
+            t->_surfSeed = newSeed;
+            t->_surfSynced = YES;
+            t->_surfGen = nvmtl_vram_tag_bump(t->_surf, t->_plane, newSeed);
+        }
+        @synchronized ([NVMTLCommandBuffer class]) {
+            if (nvmtl_surface_writers) {
+                id key = @(((uint64_t)sid << 8) | (plane & 0xffu));
+                for (id queue in nvmtl_surface_writers.keyEnumerator) {
+                    NSDictionary *writes = [nvmtl_surface_writers objectForKey:queue];
+                    NVMTLPendingSurfaceWrite *w = writes[key];
+                    if (w) w->seed = newSeed;
+                }
+            }
+        }
+    });
+}
 static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
     if (!nvmtl_ws_kernel_waits()) return;
     NSMutableSet *ids = nil;
@@ -297,7 +325,13 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
                     if (skipDirty) {
                         done = @0;
                     } else {
-                        int rc = nvmtl_vk_surface_dirty(sid, plane);
+                        int rc = dedup ? nvmtl_vk_surface_dirty_try(sid, plane) : nvmtl_vk_surface_dirty(sid, plane);
+                        if (rc > 0 && dedup) {
+                            nvmtl_ws_dirty_async(t, sid, plane, asz);
+                            static _Atomic uint64_t offloaded;
+                            const uint64_t n = atomic_fetch_add_explicit(&offloaded, 1, memory_order_relaxed) + 1;
+                            if (!(n & (n - 1))) nvlog("opt: ws_mark_pending offloaded %llu contended dirty marks off ws_main_thread", (unsigned long long)n);
+                        }
                         done = @(rc);
                         if (rc == 0 && dedup && plane == 0) {
                             const uint32_t newSeed = IOSurfaceGetSeed(t->_surf);
@@ -653,6 +687,8 @@ static int nvmtl_skip_empty_on(void) {
     [self nvmtlReleaseCapacity];
 }
 - (void)nvmtlFinishCallbacks {
+    if (_gpuEnd > _gpuStart && (_gpuEnd - _gpuStart) >= 0.0055)
+        nvmtl_vk_boost_note_work(60u);
     if (nvmtl_cbt_on() && _cbtSeq)
         // C seq create commit firstSubmit gpuStart gpuEnd fenceSeen done nEnc nDispatch firstKernel (ns, CLOCK_UPTIME_RAW)
         nvmtl_cbt_line("C %llu %llu %llu %llu %llu %llu %llu %llu %u %u %s\n", (unsigned long long)_cbtSeq,
