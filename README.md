@@ -1,15 +1,30 @@
+![Gemini](https://img.shields.io/badge/AI-Gemini-4285F4)
+![GPT](https://img.shields.io/badge/AI-GPT-10A37F)
+![DeepSeek](https://img.shields.io/badge/AI-DeepSeek-4D6BFE)
+
 # NVIDIA macOS Driver — Smoother Edition
 
 这是基于 NullMoth NVIDIA macOS Driver v3.1（`45040e97`）的个人性能优化 fork。驱动面向 x86_64 macOS 上的 NVIDIA GeForce Turing 及更新架构。性能验证主要在 RTX 4060 Laptop、macOS 26.7.1 和 3200×2000 HiDPI 内屏上完成。上游硬件记录见 [显卡支持](docs/CARD-SUPPORT.md)。
 
+## AI 协作开发
+
+本项目采用人类主导、多模型协作的开发模式，借助 Google Gemini、OpenAI GPT 和 DeepSeek 进行源码分析、性能优化、技术研究及测试验证。项目维护者负责技术路线、最终决策与发布。
+
 ## 优化内容
 
 - Metal 插件缩短 WindowServer 的资源导入与渲染提交路径，加入异步 IOSurface 上传、延迟开启动态渲染及按负载申请短时 GPU 加速。
-- 修正 bindless 全量绑定路径遗漏的采样依赖，以及其他纹理、上传与队列同步问题。测试中的桌面马赛克已消除。
+- 修正 bindless 全量绑定路径遗漏的采样依赖，以及其他纹理、上传与队列同步问题。
 - NVK 复用池化图像的 GPU 虚拟地址，减少重新映射，并缩短 WindowServer 提交与状态提示的竞争路径。
 - NVRM 减少 KMS 空转和 RM 中断下半部的锁竞争。NVAccel 并行跟踪 DisplayPipe 完成事件。NVRMFB 缩小显示锁范围并改善显存池复用。
 
-165 Hz 下，V1.1 的四应用台前调度切换由安全模式的 46.7 FPS 提升到 81.4–81.9 FPS。V1.6 在另一组 165 Hz 测试中开启内核优化后达到 86.77 FPS。60 Hz 下的帧时间和测试负载见 [性能记录](docs/PERFORMANCE.md)。
+## 台前调度四应用切换实测
+
+V1.1 基线是基于 NullMoth v3.1 的早期日用优化版。该版修复了 bindless 纹理同步导致的桌面马赛克，默认启用 WindowServer 快速路径、NVK 虚拟地址复用和 NVRM 只读页固定回退（`debug.nvrm_upin_ro=1`）。
+
+- **165 Hz 平均帧率测试**。V1.1 为 **81.4–81.9 FPS**，WindowServer 安全模式为 **46.7 FPS**。V1.6 开启内核优化后平均为 **86.77 FPS**。
+- **60 Hz Low 帧测试**。V1.1 的 **1% Low 为 15.72 FPS，5% Low 为 23.03 FPS**。V1.6 在后台媒体转换和持续 GPU 负载下，三轮平均 **1% Low 为 25.54 FPS，5% Low 为 28.31 FPS**。
+
+测试条件与各轮数据见 [性能记录](docs/PERFORMANCE.md)。
 
 ## 下载与手动安装
 
