@@ -9,7 +9,10 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH
 # would take out a driver the user still wants.
 KEXTS="NVRM NVAccel NVRMFB NVRMAGDC NVPrimarySelector NMXAudio NMIntelFB NMGopFB"
 if [ -f "$(dirname "$0")/air-runtime-probe.bc" ]; then
-  KEXTS="NVRM NVAccel NVRMFB NVRMAGDC"
+  # The complete package installs four NVIDIA kexts and, on macOS 26 with an HD Audio
+  # controller, NMXAudio. The other NullMoth kexts are carried for the app and belong to
+  # separate products, so removing them here would take out a driver the user still wants.
+  KEXTS="NVRM NVAccel NVRMFB NVRMAGDC NMXAudio"
 fi
 EXT=/Library/Extensions; GB=/Library/GPUBundles
 KC=/Library/KernelCollections/AuxiliaryKernelExtensions.kc

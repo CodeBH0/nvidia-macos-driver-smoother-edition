@@ -36,11 +36,11 @@ bash build/build_nvencvt.sh "$REV" "$OUT/nvencvt"
 
 普通模式使用内核与 NVK 输出、Metal 插件、翻译器和视频库。命令见 [增量包手动安装与恢复](docs/MANUAL-INSTALL.md)。
 
-### 完整包（实验版）
+### 完整包
 
-完整包从相同的独立构建输出组装，增加干净的插件元数据、AIR 解码器和 LLVM 运行库。构建机和目标系统均可在没有 NullMoth 安装的状态下使用对应流程。
+完整包以上游 NullMoth 完整发行包为底，叠加本仓库构建的组件。上游包提供音频、SMN/HDA/GPU kext、Vulkan loader、DLSS/boost 工具、AIR 资源、视频编解码库和完整安装脚本；本仓库只替换自己优化的 NVRM/NVRMFB/NVRMAGDC、两版 NVAccel、Metal 插件、翻译器、NVK、AIR 解码器和 LLVM 运行库。只按旧的 `--full` 方式从独立输出组装会漏掉前者，得到的不是完整包。
 
-用 LLVM 22.1.8 的源码和 Ninja 构建 macOS 15.0 起用的 x86_64 运行库。关闭 zlib 与 zstd，使库仅链接 macOS 自带的动态库。将 `LLVM_SOURCE` 指向 LLVM 项目的源码树，`OUT` 指向构建输出目录。
+先按上文构建 `$OUT/inputs`、`$OUT/plugin`、`$OUT/xlate`、`$OUT/nvencvt`，再构建 LLVM 运行库和 AIR 解码器：
 
 ```sh
 cmake -S "$LLVM_SOURCE/llvm" -B "$OUT/llvm-build" -G Ninja \
@@ -52,12 +52,42 @@ cmake --build "$OUT/llvm-build" --target LLVM llvm-as
 cmake --install "$OUT/llvm-build" --component LLVM
 cmake --install "$OUT/llvm-build" --component llvm-as
 
-bash build/package_manual_update.sh --full "$OUT/llvm" "$LLVM_SOURCE/llvm/LICENSE.TXT" \
-  "$OUT/inputs" "$OUT/plugin/NVMTLDriver" "$OUT/xlate/libnvmtl_translate.dylib" \
-  "$OUT/nvencvt/libnvencvt.dylib" smoother-edition-full.tar.gz
+bash build/build_air_dis.sh "$OUT/plugin"
+mkdir -p "$OUT/fork"
+printf 'define i32 @smoother_air_probe() { ret i32 0 }\n' |
+  "$OUT/llvm/bin/llvm-as" -o "$OUT/fork/air-runtime-probe.bc"
 ```
 
-构建会签署用户态二进制和完整插件，执行 LLVM 解码检查，并在压缩包内附带固件获取、安装和卸载脚本。完整包暂未经过实机安装或卸载测试。见 [完整包安装与卸载](docs/FULL-INSTALL.md)。
+把本仓库的组件按完整包布局放进 `$OUT/fork`：
+
+```sh
+mkdir -p "$OUT/fork/Library/Extensions" "$OUT/fork/Library/NullMoth/kexts/15" \
+  "$OUT/fork/Library/NullMoth/kexts/26" \
+  "$OUT/fork/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/air-runtime" \
+  "$OUT/fork/Library/GPUBundles/nvmtl"
+cp -R "$OUT/inputs/kexts/nvrm/NVRM.kext" "$OUT/inputs/kexts/fb/NVRMFB.kext" \
+  "$OUT/inputs/kexts/agdc/NVRMAGDC.kext" "$OUT/fork/Library/Extensions/"
+cp -R "$OUT/inputs/kexts/accel/NVAccel.kext" "$OUT/fork/Library/NullMoth/kexts/15/"
+cp -R "$OUT/inputs/kexts/accel26/NVAccel.kext" "$OUT/fork/Library/NullMoth/kexts/26/"
+cp "$OUT/plugin/NVMTLDriver" "$OUT/plugin/nvmtl-air-dis" \
+  "$OUT/xlate/libnvmtl_translate.dylib" "$OUT/nvencvt/libnvencvt.dylib" \
+  "$OUT/fork/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/"
+cp "$OUT/llvm/lib/libLLVM.dylib" \
+  "$OUT/fork/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/air-runtime/"
+cp "$OUT/inputs/nvk/libvulkan_nouveau.dylib" "$OUT/fork/Library/GPUBundles/nvmtl/"
+```
+
+下载并解压上游完整包，然后组装：
+
+```sh
+curl -L -o /tmp/nullmoth-3.1.tar.gz \
+  https://github.com/nullmoth/nvidia-macos-driver/releases/download/v3.1/nullmoth-nvidia-3.1.tar.gz
+tar -xzf /tmp/nullmoth-3.1.tar.gz -C /tmp
+
+bash build/package_complete.sh /tmp/pkgroot "$OUT/fork" smoother-edition-full.tar.gz
+```
+
+`package_complete.sh` 会保留上游包里的全部组件，替换本仓库构建的文件，重新签署 `NVMTLDriver.bundle`，生成 `SHA256SUMS`，并运行 `check_package.sh` 和运行时检查。发布前仍应在真机上走一遍安装和卸载；静态校验不能代替真机验证。见 [完整包安装与卸载](docs/FULL-INSTALL.md)。
 
 ### 主机测试
 

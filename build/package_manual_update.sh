@@ -9,7 +9,8 @@ if [ "${1:-}" = --full ]; then
   shift 3
 fi
 [ "$#" -eq 5 ] || {
-  echo "用法: $0 [--full <LLVM prefix> <LLVM license>] <release-inputs> <NVMTLDriver> <libnvmtl_translate.dylib> <libnvencvt.dylib> <输出.tar.gz>" >&2
+  echo "用法: $0 <release-inputs> <NVMTLDriver> <libnvmtl_translate.dylib> <libnvencvt.dylib> <输出.tar.gz>" >&2
+  echo "完整包请用 build/package_complete.sh <上游完整包 pkgroot> <本 fork 组件树> <输出.tar.gz>" >&2
   exit 2
 }
 inputs=$1
@@ -74,57 +75,9 @@ cp -R "$repo/licenses" "$root/"
 cp "$repo/translator/LICENSE" "$root/licenses/metal2vulkan-LICENSE.txt"
 cp "$repo/translator/COPYING" "$root/licenses/metal2vulkan-COPYING.txt"
 if [ "$full" -eq 1 ]; then
-  full_root=$tmp/pkgroot
-  gpu=$full_root/Library/GPUBundles
-  ext=$full_root/Library/Extensions
-  variants=$full_root/Library/NullMoth/kexts
-  bundle=$gpu/NVMTLDriver.bundle
-  macos=$bundle/Contents/MacOS
-  mkdir -p "$ext" "$variants" "$bundle/Contents"
-  mv "$extensions/common/"*.kext "$ext/"
-  mv "$extensions/15" "$extensions/26" "$variants/"
-  mv "$metal" "$macos"
-  mv "$nvk" "$gpu/nvmtl"
-
-  cp "$repo/package/full/Info.plist" "$bundle/Contents/"
-  cp "$repo/package/full/nvmtl-allow.txt" "$gpu/"
-  cp "$repo/package/full/"{nvk_icd.json,nvrm610.conf} "$gpu/nvmtl/"
-  mkdir "$macos/air-runtime"
-  stage_binary "$llvm/lib/libLLVM.dylib" "$macos/air-runtime/libLLVM.dylib"
-  # The release runtime is linked only against macOS system libraries.
-  otool -L "$macos/air-runtime/libLLVM.dylib" |
-    awk 'NR > 2 && $1 !~ /^\/(usr\/lib|System\/Library)\// { bad=1 } END { exit bad }' ||
-    { echo "LLVM 运行库含未打包依赖" >&2; exit 1; }
-  bash "$repo/build/build_air_dis.sh" "$macos"
-  for binary in "$macos/"* "$macos/air-runtime/libLLVM.dylib" "$gpu/nvmtl/libvulkan_nouveau.dylib"; do
-    [ -f "$binary" ] || continue
-    vtool -show-build "$binary" | awk '
-      $1 == "minos" || $1 == "version" {
-        split($2, version, ".");
-        if (version[1] < 15 || (version[1] == 15 && version[2] + 0 == 0 && version[3] + 0 == 0)) compatible=1
-      }
-      END { exit !compatible }' || { echo "产物要求高于 macOS 15.0 或缺少部署版本 $binary" >&2; exit 1; }
-  done
-  codesign -f -s - "$bundle"
-  codesign --verify --deep --strict "$bundle"
-
-  test -s "$llvm_license"
-  cp "$llvm_license" "$root/licenses/LLVM-LICENSE.txt"
-  mv "$root/"{LICENSE,NOTICE,licenses} "$full_root/"
-  cp "$repo/docs/FULL-INSTALL.md" "$full_root/安装说明.md"
-  for script in install.sh uninstall.sh fw_fetch.sh sums_complete.sh nullmoth-runtime-check.sh; do
-    install -m 755 "$repo/package/$script" "$full_root/$script"
-  done
-  printf 'define i32 @smoother_air_probe() { ret i32 0 }\n' |
-    "$llvm/bin/llvm-as" -o "$full_root/air-runtime-probe.bc"
-  "$full_root/nullmoth-runtime-check.sh" "$full_root"
-  (
-    cd "$full_root"
-    find . -type f ! -name SHA256SUMS -print0 | xargs -0 shasum -a 256 > SHA256SUMS
-    shasum -a 256 --strict -c SHA256SUMS --quiet
-  )
-  bash "$full_root/sums_complete.sh" "$full_root"
-  archive_root=pkgroot
+  echo "完整包已改由 build/package_complete.sh 组装：以上游完整发行包为底，叠加本仓库优化组件。" >&2
+  echo "本脚本只生成增量包（不含上游完整包里的音频、SMN/HDA、Vulkan loader、DLSS 等组件）。" >&2
+  exit 2
 else
   archive_root=smoother-edition
 fi

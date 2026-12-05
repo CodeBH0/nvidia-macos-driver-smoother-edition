@@ -1,8 +1,17 @@
-# 完整包安装与卸载（实验版）
+# 完整包安装与卸载
 
-> 完整包暂未经过实机安装或卸载测试。
+`smoother-edition-full.tar.gz` 是完整发行包：以上游 NullMoth v3.1 完整包为底，替换本仓库优化的内核驱动、Metal 插件、翻译器、NVK 和 LLVM 运行库，保留其余全部随包组件。包内包含：
 
-`smoother-edition-full.tar.gz` 可在符合要求的系统上独立安装。包内包含 NVRM、NVRMFB、NVRMAGDC、两版 NVAccel、Metal 插件、AIR 翻译器、LLVM 运行库、视频编解码组件和 NVK。固件安装步骤从 NVIDIA 获取 620.70.06 固件，也可从用户提供的 NVIDIA 官方驱动文件中提取。
+- 四个 NVIDIA kext：NVRM、NVRMFB、NVRMAGDC，以及按 macOS 版本选择的 NVAccel；
+- macOS 26 上的 NMXAudio 音频驱动（只有检测到 HD Audio 控制器时才安装）；
+- Metal 插件、AIR 翻译器、打包的 LLVM 运行库和十个视频编解码库；
+- NVK、`libvulkan_nouveau.dylib` 和上游的 Vulkan loader；
+- 随包携带的 NMGopFB、NMHDA、NMIntelFB、NMKbdBacklight、NMSMN kext，GPU boost、RyzenAdj、DLSS 工具、Safari 复制脚本和固件提取工具；
+- 固件获取、安装、卸载、运行时检查和 SHA256SUMS 校验脚本。
+
+随包携带的组件不等于全部自动安装：`install.sh` 只安装四个 NVIDIA kext，并在 macOS 26 且存在 HD Audio 控制器时安装 NMXAudio。其他 kext 和工具供 1401 Mac App 或上游安装流程按需使用。
+
+本轮发布只做了静态校验（代码签名、SHA256SUMS、Mach-O 部署版本、包结构、AIR 解码探针），未做真机安装或卸载测试。
 
 ## 先用 1401 配置 EFI 和恢复入口
 
@@ -48,7 +57,7 @@ sudo env NULLMOTH_FW_RUN=/绝对路径/NVIDIA-Linux-x86_64-620.70.06.run ./insta
 sudo ./uninstall.sh
 ```
 
-脚本移除驱动和本包安装的运行时文件，更新辅助内核集合。完成后手动重启。若启动后无法使用桌面，可在 OpenCore 菜单选择 **1401: Remove NVIDIA driver**，或通过 `-nvoff` 启动后执行包内卸载脚本。
+脚本移除驱动和本包安装的运行时文件，包括 macOS 26 上安装的 NMXAudio，更新辅助内核集合。完成后手动重启。若启动后无法使用桌面，可在 OpenCore 菜单选择 **1401: Remove NVIDIA driver**，或通过 `-nvoff` 启动后执行包内卸载脚本。
 
 ## 已有 NullMoth v3.1 环境
 
