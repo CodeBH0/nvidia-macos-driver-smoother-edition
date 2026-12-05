@@ -1,5 +1,5 @@
---- a/src/nouveau/vulkan/nvk_cmd_draw.c	2026-11-25 20:42:39
-+++ b/src/nouveau/vulkan/nvk_cmd_draw.c	2026-12-01 22:46:34
+--- a/src/nouveau/vulkan/nvk_cmd_draw.c
++++ b/src/nouveau/vulkan/nvk_cmd_draw.c
 @@ -15,6 +15,13 @@
  
  #include "util/bitpack_helpers.h"
@@ -14,24 +14,18 @@
  #include "vk_format.h"
  #include "vk_render_pass.h"
  #include "vk_standard_sample_locations.h"
-@@ -1068,12 +1075,278 @@
-    }
- 
+@@ -1070,10 +1077,242 @@
     return true;
-+}
-+
+ }
+ 
 +DEBUG_GET_ONCE_BOOL_OPTION(dcc_tiled_shadow, "NVK_DCC_TILED_SHADOW", false)
-+DEBUG_GET_ONCE_BOOL_OPTION(prefer_tiled_clear, "NVK_PREFER_TILED_CLEAR", false)
-+DEBUG_GET_ONCE_BOOL_OPTION(adaptive_tiled_color, "NVK_ADAPTIVE_TILED_COLOR", false)
 +DEBUG_GET_ONCE_BOOL_OPTION(late_tiled_color, "NVK_LATE_TILED_COLOR", false)
 +DEBUG_GET_ONCE_BOOL_OPTION(late_tiled_color_audit, "NVK_LATE_TILED_COLOR_AUDIT", false)
-+DEBUG_GET_ONCE_BOOL_OPTION(late_tiled_color_clear_only, "NVK_LATE_TILED_COLOR_CLEAR_ONLY", false)
 +DEBUG_GET_ONCE_BOOL_OPTION(native_color_audit, "NVK_NATIVE_COLOR_AUDIT", false)
 +
 +enum nvk_late_color_probe {
 +   NVK_LATE_COLOR_ENABLE = 1 << 0,
 +   NVK_LATE_COLOR_AUDIT = 1 << 1,
-+   NVK_LATE_COLOR_CLEAR_ONLY = 1 << 2,
 +   NVK_NATIVE_COLOR_AUDIT = 1 << 3,
 +   NVK_LATE_COLOR_COV4 = 1 << 4,
 +};
@@ -52,14 +46,12 @@
 +         const bool safe_off = access("/private/var/run/nvmtl-ws-safe", F_OK) == 0 ||
 +                               access("/private/var/run/nvk-no-late-tiled-color", F_OK) == 0;
 +         if (!safe_off) {
-+            current = NVK_LATE_COLOR_ENABLE | NVK_LATE_COLOR_CLEAR_ONLY;
++            current = NVK_LATE_COLOR_ENABLE;
 +            snprintf(marker, sizeof(marker), "/private/var/run/nvk-late-tiled-color-audit-%d", getpid());
 +            if (access(marker, F_OK) == 0)
 +               current |= NVK_LATE_COLOR_AUDIT;
 +            if (access("/private/var/run/nvk-late-tiled-cov4", F_OK) == 0)
 +               current |= NVK_LATE_COLOR_COV4;
-+            if (access("/private/var/run/nvk-late-tiled-allow-load", F_OK) == 0)
-+               current &= ~NVK_LATE_COLOR_CLEAR_ONLY;
 +         }
 +         snprintf(marker, sizeof(marker), "/private/var/run/nvk-native-color-audit-%d", getpid());
 +         if (access(marker, F_OK) == 0)
@@ -70,8 +62,8 @@
 +   }
 +#endif
 +   return 0;
- }
- 
++}
++
 +enum nvk_late_color_result {
 +   NVK_LATE_COLOR_READY,
 +   NVK_LATE_COLOR_NOT_LINEAR,
@@ -226,15 +218,13 @@
 +nvk_record_tiled_color_draw(struct nvk_cmd_buffer *cmd)
 +{
 +   struct nvk_rendering_state *render = &cmd->state.gfx.render;
-+   if (!render->tiled_coverage_history && !render->color_target_words)
++   if (!render->color_target_words)
 +      return;
 +   const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
 +   if (!(dyn->cb.color_write_enables & 1u) || !dyn->cb.attachments[0].write_mask)
 +      return;
-+   if (dyn->vp.scissor_count != 1) {
-+      render->color_copy_full = true;
++   if (dyn->vp.scissor_count != 1)
 +      return;
-+   }
 +
 +   const VkRect2D area = render->area;
 +   const VkRect2D scissor = dyn->vp.scissors[0];
@@ -248,32 +238,6 @@
 +      return;
 +   if (dyn->cb.attachments[0].blend_enable)
 +      render->blended_area += (x1 - x0) * (y1 - y0);
-+   if (render->color_load_words && !render->color_copy_full) {
-+      const VkRect2D bounds = render->color_copy_area;
-+      if (bounds.extent.width) {
-+         x0 = MIN2(x0, bounds.offset.x);
-+         y0 = MIN2(y0, bounds.offset.y);
-+         x1 = MAX2(x1, (int64_t)bounds.offset.x + bounds.extent.width);
-+         y1 = MAX2(y1, (int64_t)bounds.offset.y + bounds.extent.height);
-+      }
-+      render->color_copy_area = (VkRect2D){ { x0, y0 }, { x1 - x0, y1 - y0 } };
-+   }
-+}
-+
-+static void
-+nvk_finish_tiled_color(struct nvk_rendering_state *render)
-+{
-+   uint32_t *history = render->tiled_coverage_history;
-+   if (!history)
-+      return;
-+   const uint64_t pixels = (uint64_t)render->area.extent.width * render->area.extent.height;
-+   const uint32_t heavy = render->blended_area >= pixels * 4;
-+   uint32_t previous, current;
-+   do {
-+      previous = p_atomic_read_relaxed(history);
-+      current = ((previous << 1) | heavy) & 3u;
-+   } while (p_atomic_cmpxchg(history, previous, current) != previous);
-+   render->tiled_coverage_history = NULL;
 +}
 +
 +static bool
@@ -294,7 +258,7 @@
  {
     if (image->linear_tiled_shadow_mem[plane_idx] != NULL) {
        assert(image->linear_tiled_shadows[plane_idx].addr != 0);
-@@ -1082,6 +1355,36 @@
+@@ -1082,6 +1321,36 @@
  
     struct nvk_image_plane *plane = &image->linear_tiled_shadows[plane_idx];
     assert(plane->nil.size_B > 0);
@@ -305,7 +269,7 @@
 +   if ((adaptive || debug_get_option_dcc_tiled_shadow()) &&
 +       pdev->nvkmd->kmd_info.has_compression &&
 +       !(pdev->debug_flags & (NVK_DEBUG_NO_COMPRESSION | NVK_DEBUG_FORCE_GART)) &&
-+       (row % 128 != 0 || adaptive || debug_get_option_prefer_tiled_clear()) &&
++       (row % 128 != 0 || adaptive) &&
 +       plane->nil.compressed_pte_kind != 0 &&
 +       plane->nil.compressed_pte_kind != plane->nil.pte_kind &&
 +       image->plane_count == 1 && image->vk.image_type == VK_IMAGE_TYPE_2D &&
@@ -331,7 +295,7 @@
     VkResult result =
        nvkmd_dev_alloc_tiled_mem(dev->nvkmd, &dev->vk.base,
                                  plane->nil.size_B, plane->nil.align_B,
-@@ -1099,11 +1402,12 @@
+@@ -1099,11 +1368,12 @@
  static VkResult
  nvk_image_ensure_linear_tiled_shadow_mem(struct nvk_device *dev,
                                           struct nvk_image *image,
@@ -346,13 +310,10 @@
     simple_mtx_unlock(&image->tiled_shadow_mutex);
     return result;
  }
-@@ -1165,9 +1469,216 @@
-       default:
-          assert(!"Unknown depth format");
-          return NV9097_SET_ZCULL_DIR_FORMAT_ZFORMAT_ZF32_1;
-+   }
-+}
-+
+@@ -1168,6 +1438,180 @@
+    }
+ }
+ 
 +static void
 +nvk_emit_color_target(struct nv_push *p, uint32_t i, const struct nvk_image_view *iview,
 +                      const struct nvk_image *image, const struct nvk_image_plane *plane,
@@ -446,14 +407,13 @@
 +      P_NV9097_SET_COLOR_TARGET_THIRD_DIMENSION(p, i, 1);
 +      P_NV9097_SET_COLOR_TARGET_ARRAY_PITCH(p, i, 0);
 +      P_NV9097_SET_COLOR_TARGET_LAYER(p, i, 0);
-    }
++   }
 +
 +   bool compressed = plane == &image->linear_tiled_shadows[ip]
 +      ? nvk_shadow_compressed(image, ip) : image->is_compressed;
 +   P_IMMD(p, NV9097, SET_COLOR_COMPRESSION(i), compressed);
- }
- 
-+#define NVK_TILED_COLOR_COPY_WORDS 40
++}
++
 +
 +/* NVMTL declares all color attachments as GENERAL input attachments. An
 + * explicit per-pass hint allows the same optimization when its shaders do
@@ -471,22 +431,9 @@
 +      struct nvk_rendering_state *render = &cmd->state.gfx.render;
 +      if (render->color_target_words)
 +         nvk_late_color_audit(render, NVK_LATE_COLOR_FEEDBACK,
-+                             render->color_load_words ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR,
++                             VK_ATTACHMENT_LOAD_OP_CLEAR,
 +                             0, 0);
 +      render->color_target_words = NULL;
-+      render->tiled_coverage_history = NULL;
-+   }
-+}
-+
-+static void
-+nvk_pad_tiled_color_copy(struct nv_push *p, uint32_t count)
-+{
-+   if (count > 1) {
-+      P_0INC(p, NV9097, NO_OPERATION);
-+      for (unsigned j = 1; j < count; ++j)
-+         P_INLINE_DATA(p, 0);
-+   } else if (count == 1) {
-+      __push_immd(p, SUBC_NV9097, NV9097_NO_OPERATION, 0);
 +   }
 +}
 +
@@ -496,13 +443,11 @@
 +{
 +   if (!render->color_target_words)
 +      return;
-+   const bool load = render->color_load_words != NULL;
-+   const VkAttachmentLoadOp load_op = load ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
-+   const VkRect2D area = load && !render->color_copy_full ? render->color_copy_area : render->area;
-+   const uint64_t frame_pixels = (uint64_t)render->area.extent.width * render->area.extent.height;
++   const VkRect2D area = render->area;
++   const VkAttachmentLoadOp load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
 +   const uint64_t copy_pixels = (uint64_t)area.extent.width * area.extent.height;
 +   const uint64_t clear_mult = (nvk_windowserver_tiled_color() & NVK_LATE_COLOR_COV4) ? 4 : 2;
-+   if (!copy_pixels || render->blended_area < MAX2(frame_pixels, copy_pixels * (load ? 8 : clear_mult))) {
++   if (!copy_pixels || render->blended_area < copy_pixels * clear_mult) {
 +      nvk_late_color_audit(render, NVK_LATE_COLOR_COVERAGE, load_op, copy_pixels, 0);
 +      return;
 +   }
@@ -517,11 +462,7 @@
 +      return;
 +   }
 +
-+   /* These words still belong to this recording command buffer. Construct the
-+    * color target and optional LOAD in local pushes before replacing any of
-+    * the live words. For LOAD the two copies cover the draw bounds. CLEAR
-+    * keeps the original render area because its clear writes outside them.
-+    */
++   /* Encode the replacement color target before changing the recorded push. */
 +   uint32_t target[16];
 +   struct nv_push p;
 +   nv_push_init(&p, target, ARRAY_SIZE(target), SUBC_MASK_ALL);
@@ -531,19 +472,6 @@
 +      return;
 +   }
 +
-+   if (load) {
-+      uint32_t copy[NVK_TILED_COLOR_COPY_WORDS];
-+      struct nv_push b;
-+      nv_push_init(&b, copy, ARRAY_SIZE(copy), SUBC_MASK_ALL);
-+      nvk_linear_render_copy(cmd, view, area, true, &b);
-+      if (nv_push_dw_count(&b) > ARRAY_SIZE(copy)) {
-+         nvk_late_color_audit(render, NVK_LATE_COLOR_PACKET, load_op, copy_pixels, 1);
-+         return;
-+      }
-+      nvk_pad_tiled_color_copy(&b, ARRAY_SIZE(copy) - nv_push_dw_count(&b));
-+      memcpy(render->color_load_words, copy, sizeof(copy));
-+      render->color_copy_area = area;
-+   }
 +   memcpy(render->color_target_words, target, render->color_target_count * sizeof(*target));
 +   render->linear = false;
 +   if (render->late_color_audit)
@@ -554,8 +482,8 @@
 +   const uint32_t n = p_atomic_inc_return(&selected);
 +   if (!(n & (n - 1))) {
 +      char message[128];
-+      snprintf(message, sizeof(message), "nvk late tiled color: %ux%u %s (pass %u)",
-+               area.extent.width, area.extent.height, load ? "LOAD" : "CLEAR", n);
++      snprintf(message, sizeof(message), "nvk late tiled color: %ux%u CLEAR (pass %u)",
++               area.extent.width, area.extent.height, n);
 +      nvk_late_color_log(message);
 +   }
 +}
@@ -563,7 +491,7 @@
  VKAPI_ATTR void VKAPI_CALL
  nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
                        const VkRenderingInfo *pRenderingInfo)
-@@ -1176,6 +1687,8 @@
+@@ -1176,6 +1620,8 @@
     struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
     const struct nvk_physical_device *pdev = nvk_device_physical(dev);
     struct nvk_rendering_state *render = &cmd->state.gfx.render;
@@ -572,71 +500,42 @@
  
     memset(render, 0, sizeof(*render));
  
-@@ -1213,6 +1726,58 @@
+@@ -1213,6 +1659,29 @@
     }
  
     render->linear = nvk_rendering_linear(render);
 +   const unsigned ws_probe = nvk_windowserver_tiled_color();
 +   if ((ws_probe & NVK_NATIVE_COLOR_AUDIT) || debug_get_option_native_color_audit())
 +      nvk_audit_native_color(render);
-+   const bool requested = (ws_probe & NVK_LATE_COLOR_ENABLE) || debug_get_option_late_tiled_color();
-+   const bool clear_only = requested && ((ws_probe & NVK_LATE_COLOR_CLEAR_ONLY) ||
-+                                        debug_get_option_late_tiled_color_clear_only());
-+   const bool late = requested && (!clear_only || (render->color_att_count &&
-+                     pRenderingInfo->pColorAttachments[0].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR));
-+   const bool adaptive = !requested && debug_get_option_adaptive_tiled_color();
-+   const bool forced = !requested && debug_get_option_prefer_tiled_clear();
++   const bool late = ((ws_probe & NVK_LATE_COLOR_ENABLE) || debug_get_option_late_tiled_color()) &&
++                     render->color_att_count &&
++                     pRenderingInfo->pColorAttachments[0].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
 +   render->late_color_audit = late && ((ws_probe & NVK_LATE_COLOR_AUDIT) ||
 +                                      debug_get_option_late_tiled_color_audit());
 +   bool defer_color = false;
-+   bool tiled_color = false;
-+   const bool check_tiled_color = adaptive || forced || late;
-+   const enum nvk_late_color_result candidate = check_tiled_color
-+      ? nvk_tiled_color_candidate(render, pRenderingInfo, late, nvmtl_no_feedback)
-+      : NVK_LATE_COLOR_READY;
-+   if (candidate != NVK_LATE_COLOR_READY) {
-+      const VkRenderingAttachmentInfo *att = render->color_att_count ? pRenderingInfo->pColorAttachments : NULL;
-+      const VkAttachmentLoadOp load = att ? att->loadOp : VK_ATTACHMENT_LOAD_OP_NONE;
-+      nvk_late_color_audit(render, candidate, load, 0, att ? (int)att->imageLayout : 0);
-+   } else if (check_tiled_color) {
-+      const struct nvk_image_view *view = render->color_att[0].iview;
-+      struct nvk_image *image = (struct nvk_image *)view->vk.image;
-+      const VkAttachmentLoadOp load = pRenderingInfo->pColorAttachments[0].loadOp;
-+      defer_color = late && (load == VK_ATTACHMENT_LOAD_OP_CLEAR || load == VK_ATTACHMENT_LOAD_OP_LOAD) &&
-+                    !(render->flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) &&
-+                    view->vk.layer_count == 1;
-+      if (late && !defer_color)
-+         nvk_late_color_audit(render, NVK_LATE_COLOR_UNSUPPORTED_PASS, load, 0, render->flags);
-+      bool learned = false;
-+      if (adaptive && (load == VK_ATTACHMENT_LOAD_OP_CLEAR || load == VK_ATTACHMENT_LOAD_OP_LOAD)) {
-+         render->tiled_coverage_history = load == VK_ATTACHMENT_LOAD_OP_CLEAR
-+            ? &image->tiled_coverage_clear : &image->tiled_coverage_load;
-+         learned = p_atomic_read_relaxed(render->tiled_coverage_history) == 3u;
-+      }
-+      if (learned || (forced && load == VK_ATTACHMENT_LOAD_OP_CLEAR)) {
-+         const uint8_t plane = view->planes[0].image_plane;
-+         if (nvk_image_ensure_linear_tiled_shadow_mem(dev, image, plane, learned) == VK_SUCCESS) {
-+            render->linear = false;
-+            tiled_color = true;
-+            if (learned) {
-+               static uint32_t selected;
-+               const uint32_t n = p_atomic_inc_return(&selected);
-+               if (!(n & (n - 1)))
-+                  fprintf(stderr, "nvk tiled color: %ux%u loadOp=%u (pass %u)\n",
-+                          render->area.extent.width, render->area.extent.height, load, n);
-+            }
-+         }
++   if (late) {
++      const enum nvk_late_color_result candidate =
++         nvk_tiled_color_candidate(render, pRenderingInfo, true, nvmtl_no_feedback);
++      if (candidate != NVK_LATE_COLOR_READY) {
++         nvk_late_color_audit(render, candidate, VK_ATTACHMENT_LOAD_OP_CLEAR, 0, 0);
++      } else {
++         const struct nvk_image_view *view = render->color_att[0].iview;
++         defer_color = !(render->flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) &&
++                       view->vk.layer_count == 1;
++         if (!defer_color)
++            nvk_late_color_audit(render, NVK_LATE_COLOR_UNSUPPORTED_PASS,
++                                 VK_ATTACHMENT_LOAD_OP_CLEAR, 0, render->flags);
 +      }
 +   }
  
     const VkRenderingAttachmentLocationInfoKHR ral_info = {
        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO_KHR,
-@@ -1263,106 +1828,22 @@
+@@ -1263,106 +1732,22 @@
           if (!render->linear &&
               plane->nil.levels[0].tiling.gob_type == NIL_GOB_TYPE_LINEAR) {
              VkResult result;
 -            result = nvk_image_ensure_linear_tiled_shadow_mem(dev, image, ip);
-+            result = tiled_color ? VK_SUCCESS : nvk_image_ensure_linear_tiled_shadow_mem(dev, image, ip, false);
++            result = nvk_image_ensure_linear_tiled_shadow_mem(dev, image, ip, false);
              if (result != VK_SUCCESS)
                 vk_command_buffer_set_error(&cmd->vk, result);
              plane = &image->linear_tiled_shadows[ip];
@@ -667,7 +566,12 @@
 -            addr += iview->vk.base_array_layer *
 -                    (uint64_t)nil_image->array_stride_B;
 -            assert(layer_count <= iview->vk.layer_count);
--         }
++         uint32_t *target = p->end;
++         nvk_emit_color_target(p, i, iview, image, plane, ip, layer_count);
++         if (defer_color && i == 0) {
++            render->color_target_words = target;
++            render->color_target_count = p->end - target;
+          }
 -
 -         P_MTHD(p, NV9097, SET_COLOR_TARGET_A(i));
 -         P_NV9097_SET_COLOR_TARGET_A(p, i, addr >> 32);
@@ -736,57 +640,33 @@
 -            P_NV9097_SET_COLOR_TARGET_THIRD_DIMENSION(p, i, 1);
 -            P_NV9097_SET_COLOR_TARGET_ARRAY_PITCH(p, i, 0);
 -            P_NV9097_SET_COLOR_TARGET_LAYER(p, i, 0);
-+         uint32_t *target = p->end;
-+         nvk_emit_color_target(p, i, iview, image, plane, ip, layer_count);
-+         if (defer_color && i == 0) {
-+            render->color_target_words = target;
-+            render->color_target_count = p->end - target;
-          }
+-         }
 -
 -         P_IMMD(p, NV9097, SET_COLOR_COMPRESSION(i), image->is_compressed);
        } else {
           P_MTHD(p, NV9097, SET_COLOR_TARGET_A(i));
           P_NV9097_SET_COLOR_TARGET_A(p, i, 0);
-@@ -1724,10 +2205,15 @@
+@@ -1724,9 +2109,8 @@
  
        const VkAttachmentLoadOp load_op =
           pRenderingInfo->pColorAttachments[i].loadOp;
 -      if (!render->linear &&
 -          plane->nil.levels[0].tiling.gob_type == NIL_GOB_TYPE_LINEAR &&
 -          load_op == VK_ATTACHMENT_LOAD_OP_LOAD)
--         nvk_linear_render_copy(cmd, iview, render->area, true);
-+      if (load_op == VK_ATTACHMENT_LOAD_OP_LOAD) {
-+         if (defer_color) {
-+            struct nv_push *copy = nvk_cmd_buffer_push(cmd, NVK_TILED_COLOR_COPY_WORDS);
-+            render->color_load_words = copy->end;
-+            nvk_pad_tiled_color_copy(copy, NVK_TILED_COLOR_COPY_WORDS);
-+         } else if (!render->linear && plane->nil.levels[0].tiling.gob_type == NIL_GOB_TYPE_LINEAR) {
-+            nvk_linear_render_copy(cmd, iview, render->area, true, NULL);
-+         }
-+      }
++      if (load_op == VK_ATTACHMENT_LOAD_OP_LOAD && !render->linear &&
++          plane->nil.levels[0].tiling.gob_type == NIL_GOB_TYPE_LINEAR)
+          nvk_linear_render_copy(cmd, iview, render->area, true);
     }
  
-    uint32_t clear_count = 0;
-@@ -1791,6 +2277,8 @@
+@@ -1791,6 +2175,7 @@
  {
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
     struct nvk_rendering_state *render = &cmd->state.gfx.render;
 +   nvk_apply_late_tiled_color(cmd, render);
-+   nvk_finish_tiled_color(render);
  
     struct nvk_zcull_plane* zcull_plane = nvk_get_zcull_plane(render);
     if (zcull_plane &&
-@@ -1811,7 +2299,8 @@
-          if (!render->linear &&
-              plane->nil.levels[0].tiling.gob_type == NIL_GOB_TYPE_LINEAR &&
-              render->color_att[i].store_op == VK_ATTACHMENT_STORE_OP_STORE)
--            nvk_linear_render_copy(cmd, iview, render->area, false);
-+            nvk_linear_render_copy(cmd, iview,
-+               render->color_load_words ? render->color_copy_area : render->area, false, NULL);
-       }
-    }
- 
-@@ -4420,6 +4909,7 @@
+@@ -4420,6 +4805,7 @@
  {
     nvk_cmd_buffer_flush_push_descriptors(cmd, &cmd->state.gfx.descriptors);
     nvk_cmd_flush_gfx_dynamic_state(cmd);
@@ -869,3 +749,25 @@
     if (gs != 0 || !e.hSrcClient || !e.hSrcMemory || !e.size || (e.size & (_dev->pdev->bind_align_B - 1)))
        return vk_errorf(log_obj, VK_ERROR_INVALID_EXTERNAL_HANDLE,
                         "import: NVRM SURF_VRAM (surface %u plane %u, %llu B) -> %#x client %#x mem %#x size %llu", in.surfaceID,
+--- a/src/nouveau/vulkan/nvk_cmd_buffer.h
++++ b/src/nouveau/vulkan/nvk_cmd_buffer.h
+@@ -194,12 +194,19 @@
+    struct nvk_attachment stencil_att;
+    struct nvk_attachment fsr_att;
+ 
++   /* Late tiled-color decisions patch this pass's reserved push words. */
++   uint32_t *color_target_words;
++   uint32_t color_target_count;
++   uint64_t blended_area;
++   bool late_color_audit;
++
+    /* True if all the conditions are met to allow rendering to linear */
+    bool linear;
+ };
+ 
+ struct nvk_graphics_state {
+    struct nvk_rendering_state render;
++   bool nvmtl_tiled_color_hint;
+    struct nvk_descriptor_state descriptors;
+ 
+    VkShaderStageFlags shaders_dirty;

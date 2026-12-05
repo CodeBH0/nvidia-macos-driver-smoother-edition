@@ -15,7 +15,7 @@
 
 ## 运行时排查
 
-创建 `/private/var/run/nvmtl-ws-safe` 可关闭 WindowServer 的默认快速路径，删除该文件可重新启用。可以用 `nvmtl-no-asyncup`、`nvmtl-no-lazypass` 和 `nvmtl-no-boost` 单项排查，同目录下的 `nvk-no-reuse-va` 用于关闭地址复用。开关由驱动定时检查，持续对比时使用相同的窗口布局。
+创建 `/private/var/run/nvmtl-ws-safe` 可关闭 WindowServer 的默认快速路径，删除该文件可重新启用。可以用 `nvmtl-no-asyncup`、`nvmtl-no-lazypass` 和 `nvmtl-no-boost` 单项排查，同目录下的 `nvk-no-reuse-va` 用于关闭地址复用。NVK 的延迟平铺渲染只用于满足条件的 CLEAR pass，可用同目录的 `nvk-no-late-tiled-color` 关闭。开关由驱动定时检查，持续对比时使用相同的窗口布局。
 
 ```sh
 sysctl debug.nvrm_upin_ro debug.nvrmfb_flip_latch debug.nvrmfb_flip_latch_timeouts

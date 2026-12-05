@@ -21,7 +21,6 @@
 - [驱动架构](docs/HOW-IT-WORKS.md)
 - [故障排查](docs/TROUBLESHOOTING.md)
 - [从源码构建](DEVELOPING.md)
-- [提交问题与改动](CONTRIBUTING.md)
 - [组件来源和许可证](docs/PROVENANCE.md)
 
 ## 来源与致谢

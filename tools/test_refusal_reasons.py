@@ -117,7 +117,7 @@ assert 'return -1' not in body, 'nvmtl_vk_cmd_begin must not refuse without a ca
 for why in ('BACKEND_DOWN', 'POOL', 'ALLOC', 'BEGIN'):
     assert body.count('nvmtl_cmd_refused(NVMTL_REFUSE_%s,' % why) == 1, why
 assert re.search(r'nvmtl_cmd_refused\(NVMTL_REFUSE_BACKEND_DOWN, 0\)', body)
-refused = cut(vk, 'static int nvmtl_cmd_refused(', '\nint nvmtl_vk_cmd_begin(')
+refused = cut(vk, 'static int nvmtl_cmd_refused(', '\n}')
 # nvlog throttles by format string: one call site per cause, so a flood of one cannot hide the first line of another
 assert refused.count('nvlog(') == 4, 'one nvlog call site per cause'
 for why in ('BACKEND_DOWN', 'POOL', 'ALLOC', 'BEGIN'):
