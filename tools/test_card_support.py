@@ -129,7 +129,7 @@ def device_table():
     # the driver's own list is the source of truth; 1401's copy (nvidia_gsp_ids.json) is checked against it in 1401
     keys = re.search(r'^SUPPORTED_IDS="\n(.*?)\n"$', (ROOT / "package/install.sh").read_text(), re.S | re.M).group(1).split()
     assert keys == sorted(set(keys)) and all(re.fullmatch(r"[0-9A-F]{4}", k) for k in keys), "ids: sorted, unique, 4 upper-case hex"
-    count = re.search(r"carries (\d+) distinct display-card PCI device IDs", (ROOT / "docs/CARD-SUPPORT.md").read_text())
+    count = re.search(r"(\d+) 个显示设备 PCI ID", (ROOT / "docs/CARD-SUPPORT.md").read_text())
     assert count and int(count.group(1)) == len(keys), ("docs/CARD-SUPPORT.md", count and count.group(1), len(keys))
     print("PASS device table: %d ids; the installer and CARD-SUPPORT.md agree" % len(keys))
 

@@ -1,8 +1,8 @@
 --- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c
 +++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c
 @@ -130,6 +130,9 @@
+       return vk_errorf(log_obj, VK_ERROR_UNKNOWN, "NV50_MEMORY_VIRTUAL: RM gave format %#x for pte_kind %#x", params.format, pte_kind);
     }
-    va->hMemoryVirt = hMemoryVirt;
     va->base.addr = params.offset;
 +   /* Record the actual RM PTE kind (for generic pte_kind==0, RM assigns 0x6 on Turing+/Ada). */
 +   if (params.format != 0)

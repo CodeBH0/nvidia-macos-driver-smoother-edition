@@ -1,17 +1,10 @@
-name: It works on my machine
-description: Tell us a machine that reached the desktop, so 1401 sets it up the same way for everyone with it.
-title: "[Works] <CPU> + <GPU> + <board or laptop>"
-labels: [works]
+name: 硬件验证
+description: 记录在具体硬件上的实测结果
 body:
-  - type: input
-    id: report
+  - type: textarea
+    id: result
     attributes:
-      label: Send logs report ID from the working Mac
-      placeholder: NM-
+      label: 硬件、系统与结果
+      description: 请注明显卡、macOS、驱动版本、显示拓扑、刷新率与已验证功能
     validations:
       required: true
-  - type: textarea
-    id: notes
-    attributes:
-      label: Anything you had to do that 1401 did not do for you
-      description: BIOS settings, boot-args, kexts. This is what we build into 1401 next.

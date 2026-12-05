@@ -1,50 +1,5 @@
-# Contributing
+# 提交问题与改动
 
-Bug reports and pull requests are welcome. Please read this first; it keeps the queue small enough that every PR
-gets a real review.
+在个人 fork 报告问题时，请附显卡型号、macOS 构建号、驱动版本、内外屏连接方式和刷新率。说明 v3.1 基线能否重现，以及触发问题的实际操作。日志请删除用户名、硬件序列号和本机路径。常用采集命令见 [故障排查](docs/TROUBLESHOOTING.md)。
 
-## Reporting a bug
-
-1. Press Send logs in the 1401 app (Windows or Mac). It gives you a report ID like `NM-ABCD1234`.
-2. Open an issue with the bug form and put the report ID in it.
-3. Describe what you see in a few sentences of your own. The logs are in the report, so don't paste them in.
-
-One problem per issue. If you found the cause, say how you know: what you ran and what it printed.
-
-## No AI-written contributions
-
-Pull requests, issues and review comments must be written by a person who understands them. AI-written code,
-descriptions and bug reports are closed without review.
-
-## Pull requests
-
-- Write it yourself and understand it. You have to be able to explain every line and answer review questions about
-  it. PRs that are pasted tool output (long generated descriptions, "say the word and I will add it", changes the
-  author can't explain) are closed without review.
-- One change per PR. A fix, a feature or a cleanup, not all three. Small PRs get merged; 2,000-line PRs sit.
-- Say what you tested. Your card, macOS version, and what you did to check it. "Builds" is not tested.
-- Keep the description short: what was wrong, what you changed, how you tested it. Link the issue.
-- Commit messages: `component: short summary` under 72 characters (`NVRMFB: fix 165 Hz mode missing`), then a
-  plain explanation if one is needed.
-- Comments in code explain why the code does what it does. They are not a log of when you found something.
-- Sign off every commit (`git commit -s`). It certifies you wrote the change or may submit it under this
-  repository's licence (Developer Certificate of Origin, <https://developercertificate.org>).
-
-Kernel changes (`kexts/`) need a boot on real hardware before they can be merged, because a bad kext stops the
-machine from starting. Say which card you booted it on.
-
-## Where help is needed
-
-See the issues labelled `help wanted`. The areas with the most open problems:
-
-- Turing (GTX 16, RTX 20): flicker and black screens on cards with a small BAR.
-- Display: ultrawide and high refresh rate modes, hot-plugging a monitor.
-- Video: hardware decode in sandboxed processes (Chrome, Photos).
-- Laptops: machines where the screen is wired to the Intel GPU.
-
-If you own a card we haven't tested, a working report (the "It works" form) is as useful as code.
-
-## Building
-
-See [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md) for the layout of the source and how each part is built.
-Setting up, the tests and the rules for changes are in [DEVELOPING.md](DEVELOPING.md).
+源码改动请遵守各组件许可证，保留来源，并附可复现的验证步骤。内核和显示改动需要记录实际运行的设备与结果。构建和主机测试见 [开发指南](DEVELOPING.md)。

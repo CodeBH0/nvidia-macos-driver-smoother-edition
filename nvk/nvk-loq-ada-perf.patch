@@ -430,21 +430,20 @@
  
 --- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
 +++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
-@@ -16,7 +16,11 @@
+@@ -16,6 +16,10 @@
  #include "vk_log.h"
  
  #include <string.h>
 +#include <sys/types.h>
 +#include <sys/sysctl.h>
- 
-+static bool nvkmd_nvrm_on_battery(struct nvkmd_nvrm_pdev *pdev, uint64_t now);
 +
++static bool nvkmd_nvrm_on_battery(struct nvkmd_nvrm_pdev *pdev, uint64_t now);
+ 
  #include "class/cl0080.h" // NV01_DEVICE_0
  #include "class/cl2080.h" // NV20_SUBDEVICE_0
- #include "class/cl90f1.h" // FERMI_VASPACE_A
-@@ -659,12 +663,18 @@
-       pdev->boostMode = bv == '0' ? NVKMD_NVRM_BOOST_OFF : (bv == 'h' || bv == 'H') ? NVKMD_NVRM_BOOST_HOLD : NVKMD_NVRM_BOOST_BURST;
-    }
+@@ -674,12 +678,18 @@
+ 
+    pdev->boostMode = nvkmd_nvrm_boost_mode(nvrm610_value("BOOST"), getprogname());
     if (pdev->boostMode == NVKMD_NVRM_BOOST_HOLD) {
 -      NV2080_CTRL_PERF_BOOST_PARAMS bp = {
 -         .flags = NV2080_CTRL_PERF_BOOST_FLAGS_CMD_BOOST_TO_MAX | (NV2080_CTRL_PERF_BOOST_FLAGS_CUDA_YES << 4),   /* 0x12 */
@@ -464,10 +463,10 @@
 +      } else if (nvkmd_nvrm_diag_on()) {
 +         fprintf(stderr, "nvrm: PERF_BOOST hold deferred (on battery)\n");
 +      }
-    } else if (nvkmd_nvrm_diag_on()) {
-       fprintf(stderr, "nvrm: PERF_BOOST %s\n", pdev->boostMode == NVKMD_NVRM_BOOST_BURST ? "per burst of work" : "off");
-    }
-@@ -809,13 +819,85 @@
+    } else if (pdev->boostMode == NVKMD_NVRM_BOOST_ADAPTIVE) {
+       if (nvkmd_nvrm_diag_on())
+          fprintf(stderr, "nvrm: PERF_BOOST adaptive\n");
+@@ -827,13 +837,85 @@
  #define NVKMD_NVRM_BOOST_LEASE_S   3
  #define NVKMD_NVRM_BOOST_RENEW_NS  1000000000ull
  
@@ -509,7 +508,7 @@
  void
  nvkmd_nvrm_boost_burst(struct nvkmd_nvrm_pdev *pdev)
  {
--   if (pdev->boostMode != NVKMD_NVRM_BOOST_BURST)
+-   if (__atomic_load_n(&pdev->boostMode, __ATOMIC_RELAXED) != NVKMD_NVRM_BOOST_BURST)
 +   const int mode = __atomic_load_n(&pdev->boostMode, __ATOMIC_RELAXED);
 +   if (mode != NVKMD_NVRM_BOOST_BURST && mode != NVKMD_NVRM_BOOST_HOLD)
        return;
@@ -554,7 +553,7 @@
     uint64_t due = __atomic_load_n(&pdev->boostRenewNs, __ATOMIC_RELAXED);
     if (now < due)
        return;
-@@ -831,7 +913,9 @@
+@@ -849,7 +931,9 @@
        .duration = NVKMD_NVRM_BOOST_LEASE_S,
     };
     NV_STATUS bs = nvRmApiControl(&rm, pdev->hSubdevice, NV2080_CTRL_CMD_PERF_BOOST, &bp, sizeof bp);

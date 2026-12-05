@@ -21,6 +21,7 @@
 #                   (LLVM 22.1.x), cargo with the x86_64-apple-darwin target, bindgen, cbindgen, meson, ninja
 #   PKG_CONFIG_PATH must reach LLVMSPIRVLib.pc (SPIRV-LLVM-Translator matching the LLVM) for the native mesa_clc build
 #   NVK_SYSROOT     x86_64 prefix holding lib/pkgconfig for zlib (and any other library the build needs)
+#   NVK_PACKAGE_CACHE  optional directory of Meson wrap archives for offline builds
 #   NVK_JOBS        parallel jobs (default 6)
 #   NVK_FLOOR       macOS deployment floor (default 15.0, the release)
 #   NVK_EXTRA_PATCHES  space-separated names of extra patches in nvk/ applied last (e.g. nvk-upstream-nak)
@@ -45,7 +46,7 @@ case $REL in
   3.0) FIXES=$NVK/nvk-fixes-after-def16.patch   # 2.9's set plus the uncached command stream
        CHAIN="nvk-macos @FIXES nvk-620-kernel nvk-recycle nvk-slab nvk-slabdef nvk-hubfix nvk-perf-boost-burst nvk-rated-tdp nvk-gps-maxpower nvk-metal-wsi nvk-card-select hwrt/ttu-nak hwrt/ttu-rq curves/curves hwrt/wide nvk-warnings nvk-unbound-stage nvk-diag-nofollow nvk-stream-uncached" ;;
   3.1) FIXES=$NVK/nvk-fixes-after-def16.patch   # 3.0's set plus the late memory-access split (nvk-nak-late-split)
-       CHAIN="nvk-macos @FIXES nvk-620-kernel nvk-recycle nvk-slab nvk-slabdef nvk-hubfix nvk-perf-boost-burst nvk-rated-tdp nvk-gps-maxpower nvk-metal-wsi nvk-card-select hwrt/ttu-nak hwrt/ttu-rq curves/curves hwrt/wide nvk-warnings nvk-unbound-stage nvk-diag-nofollow nvk-stream-uncached nvk-nak-late-split" ;;
+       CHAIN="nvk-macos @FIXES nvk-620-kernel nvk-recycle nvk-slab nvk-slabdef nvk-hubfix nvk-perf-boost-burst nvk-rated-tdp nvk-gps-maxpower nvk-metal-wsi nvk-card-select hwrt/ttu-nak hwrt/ttu-rq curves/curves hwrt/wide nvk-warnings nvk-unbound-stage nvk-diag-nofollow nvk-stream-uncached nvk-nak-late-split nvk-loq-ada-perf nvk-reuse-va nvk-60hz-low-frame-opt" ;;
   2.8) FIXES=$NVK/release-2.8/nvk-fixes-after-def16.patch
        BASE=17ca6174   # the 2.8 / 2.8.1 package was built on this Mesa; 2.9 moved to nvk/MESA_BASE (26.3)
        CHAIN="nvk-macos @FIXES nvk-620-kernel nvk-recycle nvk-slab nvk-slabdef" ;;
@@ -60,6 +61,10 @@ git -C "$MESA_GIT" cat-file -e "$BASE^{commit}" || { echo "STOP: $MESA_GIT has n
 mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd)
 S=$OUT/mesa; rm -rf "$S" "$OUT/ogkm"; mkdir -p "$S"
 git -C "$MESA_GIT" archive "$BASE" | tar -x -C "$S"
+if [ -n "${NVK_PACKAGE_CACHE:-}" ]; then
+  mkdir -p "$S/subprojects/packagecache"
+  cp "$NVK_PACKAGE_CACHE"/*.tar.gz "$S/subprojects/packagecache/"
+fi
 
 # Headers: NVK compiles against the 610 open kernel module headers with the 620 nvos.h change applied.
 cp -R "$OGKM" "$OUT/ogkm"
@@ -85,9 +90,11 @@ find "$S" -name '*.orig' -o -name '*.rej' | grep . && { echo "STOP: patch left .
 # tree: tools from another Mesa revision give no build error and deserialize as garbage at run time.
 H=$OUT/host
 if [ ! -x "$H/bin/mesa_clc" ] || [ ! -x "$H/bin/vtn_bindgen2" ]; then
+  rtti=true
+  if [ "$(llvm-config --has-rtti)" = NO ]; then rtti=false; fi
   meson setup "$OUT/clc-native" "$S" -Dbuildtype=release -Dprefix="$H" -Dllvm=enabled -Dmesa-clc=enabled -Dinstall-mesa-clc=true \
     -Dvulkan-drivers= -Dgallium-drivers= -Dplatforms= -Degl=disabled -Dgbm=disabled -Dgles1=disabled -Dgles2=disabled -Dglx=disabled \
-    -Dopengl=false > "$OUT/clc-native.setup.log" 2>&1
+    -Dopengl=false -Dcpp_rtti="$rtti" > "$OUT/clc-native.setup.log" 2>&1
   ninja -C "$OUT/clc-native" -j"$JOBS" src/compiler/clc/mesa_clc src/compiler/spirv/vtn_bindgen2 > "$OUT/clc-native.log" 2>&1
   mkdir -p "$H/bin"; cp "$OUT/clc-native/src/compiler/clc/mesa_clc" "$OUT/clc-native/src/compiler/spirv/vtn_bindgen2" "$H/bin/"
 fi

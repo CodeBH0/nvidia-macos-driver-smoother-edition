@@ -1,9 +1,5 @@
-# NVRMFB display hot-plug lifecycle
+# NVRMFB 连接器热插拔
 
-NVRMFB keeps the NVKMS display handle and framebuffer instance across cable changes. A disconnect confirmed by `getDynamicDisplayInfo` marks that instance offline, clears its cached EDID length and display-audio properties, and schedules the registered `kIOFBConnectInterruptType` handler after leaving the display gate. Scanout storage and the WindowServer surface remain allocated.
+热插拔事件会更新连接状态，通知 IOFramebuffer，然后重新探测 EDID。Smoother Edition 把耗时的 AUX 与 EDID 探测移出主要显示锁，并在拓扑未变化时跳过重复音频重建。停止设备前会取消延迟回调，避免设备释放后仍执行 `reflip()`。
 
-A reconnect restores the handle's current EDID and physical size, relights the existing head with `reflip()`, republishes current display-audio properties, and schedules the same per-framebuffer handler. The callback is owned by the framebuffer instance; `scheduleCall()` retains it for queued work and `stop()` cancels and drains that call.
-
-`hasDDCConnect`, `getDDCBlock`, `kConnectionEnable`, and `kConnectionCheckEnable` reflect the offline state, so cached EDID cannot make a disconnected connector look live. If NVKMS omits a known handle from `getDisplays`, NVRMFB queries that handle directly: a successful offline result triggers the transition, while query failure or a connected result preserves the current state.
-
-Run `python tools/test_nvrmfb_hotplug_lifecycle.py` with `clang++` available. The check compiles extracted production methods and inspects the production transition path; hardware hot-plug behavior still requires runtime validation.
+开发检查可运行 `python3 tools/test_nvrmfb_hotplug_lifecycle.py`。

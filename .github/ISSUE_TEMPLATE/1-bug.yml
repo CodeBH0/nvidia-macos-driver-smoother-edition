@@ -1,57 +1,23 @@
-name: Something is broken
-description: Boot stops, black screen, flicker, an app crashes, or something else does not work.
-title: "[Bug] <what happens>"
-labels: [bug]
+name: 驱动问题
+description: 报告个人 fork 的驱动问题
+labels: ["bug"]
 body:
-  - type: markdown
+  - type: textarea
+    id: environment
     attributes:
-      value: |
-        **First press Send logs** (1401 on Windows, or the 1401 Mac app). It sends your hardware, BIOS settings, OpenCore config and logs, with your name and serial numbers removed, and gives you a report ID. Flicker? Use **Record the flicker** in the Mac app while it happens.
-  - type: input
-    id: report
-    attributes:
-      label: Send logs report ID
-      description: Looks like NM-ABCD1234. Several are fine, separated by commas.
-      placeholder: NM-
-    validations:
-      required: true
-  - type: dropdown
-    id: stage
-    attributes:
-      label: Where does it go wrong?
-      options:
-        - Building or writing the USB stick (1401 on Windows)
-        - Before the OpenCore picker / no picker
-        - After picking the installer (Apple logo, prohibited sign, text stops)
-        - During the macOS install
-        - Installing the NVIDIA driver (Mac app)
-        - Booting macOS after the driver (black / grey screen, restarts)
-        - On the desktop (flicker, lag, displays, sleep)
-        - An app or game
-        - Something else
+      label: 运行环境
+      description: 显卡型号、macOS 构建号、驱动版本、内外屏接线与刷新率
     validations:
       required: true
   - type: textarea
-    id: what
+    id: reproduce
     attributes:
-      label: What happens
-      description: What you see, and the last line on screen if it stops. A photo of the screen helps.
+      label: 复现步骤和实际结果
+      description: 请说明上游 v3.1 和 WindowServer 安全模式下是否复现
     validations:
       required: true
-  - type: checkboxes
-    id: own-words
-    attributes:
-      label: Written by you
-      options:
-        - label: I wrote this report myself. AI-written issues are closed without review (see CONTRIBUTING.md).
-          required: true
-  - type: input
-    id: app
-    attributes:
-      label: App or game (if it is one)
-      placeholder: name and version
   - type: textarea
-    id: changed
+    id: logs
     attributes:
-      label: Did you change anything yourself?
-      description: Extra boot-args, kexts or settings from a guide, a forum, an AI assistant or someone else's EFI. "No" is a fine answer.
+      label: 日志
+      description: 添加相关日志，移除账户、序列号和本机路径

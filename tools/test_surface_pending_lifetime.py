@@ -22,7 +22,7 @@ struct Descriptor { unsigned releases=0; void release() { releases++; } };
 static unsigned gCntResFree;
 static void OSAddAtomic64(int n, unsigned *value) { *value+=n; }
 struct IOAccelResource2 { unsigned freed=0; void free() { freed++; } };
-struct NVResource : IOAccelResource2 { Descriptor *fApDesc=nullptr; void free(); };
+struct NVResource : IOAccelResource2 { Descriptor *fApDesc=nullptr; unsigned fInSVPend=0; void free(); };
 '''
 checks = r'''
 int main() {

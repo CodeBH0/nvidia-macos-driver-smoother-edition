@@ -1,14 +1,3 @@
-# Workgroup interface materialization
+# 工作组接口
 
-This subsystem owns the Workgroup-facing portion of interface construction:
-
-- `types.rs` builds metadata-shaped Workgroup backing types and isolates Workgroup type graphs from
-  explicit StorageBuffer layout decoration.
-- `pointers.rs` materializes rooted pointer uses after entry parameters are spliced to real
-  interface variables. The generic rooted-pointer machinery stays here because Workgroup and
-  StorageBuffer/Private roots require the same transitive type repair.
-- `zero_initialize.rs` inserts the kernel-entry zero-fill and Workgroup memory barrier that make
-  the validation harness's refinement of undefined threadgroup contents deterministic.
-
-`passes/stage_input` decides which decoded AIR parameter is Workgroup memory and invokes interface
-materialization in the established stage-input order.
+将 AIR 的线程组资源落实为 SPIR-V 工作组存储和相关接口。重点检查共享内存大小、变量可见性以及屏障作用域。

@@ -1,12 +1,3 @@
-# Stage output
+# 着色器阶段输出
 
-This subsystem owns the remaining stage-interface closure:
-
-- rewrite fragment and vertex return values into Vulkan output variables and stores;
-- decorate output locations and builtins;
-- materialize AIR static sampler globals as descriptor-backed sampler resources.
-
-The pipeline invokes output rewriting immediately after `stage_input`, using the exact pre-input
-type-definition snapshot returned by that pass.
-
-Vulkan forbids 8-bit Input/Output components. Byte scalar/vector user outputs are zero-extended to uint32 transport slots; fragment entry truncation restores their original signed or unsigned byte bits.
+将 AIR 的返回值展开成目标阶段的接口变量，保留位置、内建语义和分量类型。应同时验证单值、复合输出及跨阶段匹配。

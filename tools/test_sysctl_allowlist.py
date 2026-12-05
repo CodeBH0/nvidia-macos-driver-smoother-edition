@@ -30,7 +30,13 @@ WRITABLE = {"nvrmfb_backlight_restore", "nvaccel_igpu", "nvaccel_iop", "nvaccelf
             # Reviewed 2.9: the opt-in unlocked page-off wait, an on/off integer read only as zero/non-zero; root-only.
             "nvaccel_pageoff_unlocked_wait",
             # Reviewed loq-perf: VRAM recycle pool on/off integer switch in NVRMFB (0 disables and drains); root-only.
-            "nvrmfb_vram_pool"}
+            "nvrmfb_vram_pool",
+            # V1.6 root-only toggles and bounded timing/queue/pool tuning.
+            "nvrm_upin_ro", "nvrm_kms_fast_yield", "nvrm_kms_skip_nonstall", "nvrm_isr_bh_async",
+            "nvrm_esc_fastpath", "nvrm_pm_fastpath", "nvaccel_pageoff_unlocked_copy",
+            "nvaccel_temp_interval_ms", "nvaccel_util_interval_ms", "nvaccel_iop_ring", "nvaccel_iop_ring_depth",
+            "nvrmfb_vram_pool_class", "nvrmfb_vram_pool_cooldown_ms", "nvrmfb_vram_zero_mode",
+            "nvrmfb_flip_fast", "nvrmfb_hotplug_fast"}
 # Read-only diagnostics that print physical addresses or memory: registered only with boot-arg nvrmdiag=1, root only.
 PHYSICAL = {"nvrm_watchpage", "nvrm_physmap", "nvrm_pvsentinel", "nvrm_winwhy", "nvrm_pvchain", "nvrm_winraw"}
 DECL = re.compile(r"SYSCTL_(?:INT|UINT|QUAD|PROC|STRING|OPAQUE|LONG|ULONG)\s*\(\s*_debug\s*,\s*OID_AUTO\s*,\s*(\w+)\s*,(.*?)\)\s*;", re.S)

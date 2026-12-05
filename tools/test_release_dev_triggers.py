@@ -64,7 +64,12 @@ for f in sorted(plugin.rglob('*')):
 
 # arm 3: the trace switch is off in a release build before it reads anything
 objects = (plugin / 'NVMTLObjects.m').read_text()
-at = objects.index('static int nvmtl_trace_on(void) {')
+at = objects.index('static inline int nvmtl_trace_on(void) {')
 head = objects[at:at + 300]
 assert '#if NVMTL_RELEASE' in head and 'return 0;' in head, head
+# The passtime probe uses stat(), so the fopen/access wrappers cannot block its trigger.
+vk = (plugin / 'nvmtl_vk.c').read_text()
+at = vk.index('int nvmtl_pt_armed_poll(void)\n{')
+body = vk[at:vk.index('int nvmtl_pt_armed(void)', at)]
+assert body.index('#if !NVMTL_RELEASE') < body.index('stat(req, &st)') < body.index('#endif')
 print('release dev-trigger guards: ok')

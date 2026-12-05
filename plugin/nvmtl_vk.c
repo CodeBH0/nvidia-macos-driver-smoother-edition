@@ -8037,10 +8037,12 @@ static void nvmtl_opt_poll_cb(void)
     int lp = nvmtl_ws_opt_on("lazypass");
     if (lp != atomic_exchange_explicit(&g_opt_lazypass, lp, memory_order_relaxed))
         nvlog("opt: lazy vkCmdBeginRendering %s", lp ? "ON" : "OFF");
+#if !NVMTL_RELEASE
     snprintf(mp, sizeof mp, "/private/var/run/nvmtl-probe-%d", pid);
     atomic_store_explicit(&g_opt_probe, access(mp, F_OK) == 0, memory_order_relaxed);
     extern int nvmtl_pt_armed_poll(void);
     (void)nvmtl_pt_armed_poll();
+#endif
 }
 int nvmtl_vk_cmd_begin(nvk_queue *q, nvk_cmdbuf *out)
 {
@@ -9091,7 +9093,9 @@ static int nvmtl_counter_flush(nvk_cmdbuf *c);
 static void nvmtl_counter_retire(nvk_cmdbuf *c);
 static int nvmtl_counter_reset_finish(nvk_cmdbuf *c, VkCommandBuffer *reset);
 static int g_pt_left; static uint64_t g_pt_seq;
+#if !NVMTL_RELEASE
 static uint64_t g_pt_seen_ino; static int64_t g_pt_seen_mt;
+#endif
 void nvmtl_vk_pt_note(nvk_cmdbuf *c, uint32_t fs)
 {
     if (!c || !c->pt_open || !c->pt_pool || c->pt_n >= 128 || !fs) return;
@@ -9099,6 +9103,7 @@ void nvmtl_vk_pt_note(nvk_cmdbuf *c, uint32_t fs)
 }
 int nvmtl_pt_armed_poll(void)
 {
+#if !NVMTL_RELEASE
     if (g_pt_left <= 0) {
         char req[64]; snprintf(req, sizeof req, "/tmp/nvmtl-passtime-request-%d", (int)getpid());
         struct stat st;
@@ -9111,6 +9116,7 @@ int nvmtl_pt_armed_poll(void)
                 unlink(req); g_pt_left = 400; nvlog("passtime: ARMED for 400 passes (pid target)"); } }
         else if (access("/tmp/nvmtl-passtime-request", F_OK) == 0) { unlink("/tmp/nvmtl-passtime-request"); g_pt_left = 400; nvlog("passtime: ARMED for 400 passes"); }
     }
+#endif
     return g_pt_left > 0;
 }
 int nvmtl_pt_armed(void) { return g_pt_left > 0; }

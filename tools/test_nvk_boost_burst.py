@@ -47,8 +47,8 @@ check("command submission calls the lease policy",
 check("teardown clears a boost that may still be leased or held",
       "__atomic_load_n(&pdev->boostMode, __ATOMIC_RELAXED) != NVKMD_NVRM_BOOST_OFF" in added)
 plugin = (root / "plugin/nvmtl_vk.c").read_text()
-check("the Metal plugin queries support and sends only one-level hints",
-      set(re.findall(r"\bpnvk_interactive_boost\(g_dev,\s*([^)]*)\)", plugin)) == {"0", "1"})
+check("the Metal plugin queries support and uses a bounded maximum hint",
+      set(re.findall(r"\bpnvk_interactive_boost\(g_dev,\s*([^)]*)\)", plugin)) == {"0", "2"})
 
 # --- behaviour arms: the function against a simulated clock --------------------------------------------------------
 harness = r'''
