@@ -1,0 +1,3 @@
+# A display-owning NVIDIA GPU must be armed before WindowServer uses it.
+!WindowServer
+*

@@ -8,9 +8,14 @@
 - 缩短 WindowServer 的资源导入和提交路径，加入 IOSurface 异步上传、延迟开启渲染及按负载申请短时 GPU 加速。
 - NVK 复用池化图像的 GPU 虚拟地址，减少重复映射。内核侧减少 KMS 空转和锁竞争，改善显示队列、显存池复用和翻页等待。
 
-## 下载与手动更新
+## 下载与手动安装
 
-下载 `smoother-edition.tar.gz`，解压后按包内的《安装说明》操作。发布包用于更新已经能正常启动并加载 Metal 的 NullMoth v3.1 环境，沿用现有 OpenCore 配置和 NVIDIA 固件。包内提供 macOS 15 和 26 各自的 NVAccel，请按系统主版本选择。更新前请保留当前驱动和辅助内核集合的还原点。详见 [手动安装与恢复](https://github.com/CodeBH0/nvidia-macos-driver-smoother-edition/blob/smoother-v1.6/docs/MANUAL-INSTALL.md)。
+| tar.gz | 适用场景 | 验证状态 |
+|---|---|---|
+| `smoother-edition.tar.gz` | 已经能正常启动并加载 Metal 的 NullMoth v3.1 环境，手动更新优化组件 | macOS 26.7.1 真机安装和回退通过 |
+| `smoother-edition-full.tar.gz`（实验版） | 全新安装，解压后使用包内 `install.sh` 与 `uninstall.sh` | 暂未经过实机安装或卸载测试 |
+
+两版均提供 macOS 15 和 26 各自的 NVAccel。完整包须先用 1401 配置 EFI 并确认 OpenCore 启动菜单里的恢复入口，再进行清洁安装。安装时会获取 NVIDIA 固件。参阅 [增量包安装与恢复](https://github.com/CodeBH0/nvidia-macos-driver-smoother-edition/blob/main/docs/MANUAL-INSTALL.md) 和 [完整包安装与卸载](https://github.com/CodeBH0/nvidia-macos-driver-smoother-edition/blob/main/docs/FULL-INSTALL.md)。
 
 ## 实测范围
 

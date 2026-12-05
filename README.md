@@ -28,7 +28,12 @@ V1.1 基线是基于 NullMoth v3.1 的早期日用优化版。该版修复了 bi
 
 ## 下载与手动安装
 
-发行物为 `tar.gz`。先阅读 [手动安装与恢复](docs/MANUAL-INSTALL.md)，在可正常启动的 NullMoth v3.1 环境上按说明更新。安装包、固件和 OpenCore 配置分别由用户管理。
+| tar.gz | 适用场景 | 验证状态 |
+|---|---|---|
+| `smoother-edition.tar.gz` | 已经能正常启动并加载 Metal 的 NullMoth v3.1 环境，手动更新优化组件 | macOS 26.7.1 真机安装和回退通过 |
+| `smoother-edition-full.tar.gz`（实验版） | 全新安装，解压后使用包内 `install.sh` 与 `uninstall.sh` | 暂未经过实机安装或卸载测试 |
+
+两版均提供 macOS 15 和 26 各自的 NVAccel。完整包须先用 1401 配置 EFI 并确认 OpenCore 启动菜单里的恢复入口，再进行清洁安装。安装时会获取 NVIDIA 固件。参阅 [增量包安装与恢复](docs/MANUAL-INSTALL.md) 和 [完整包安装与卸载](docs/FULL-INSTALL.md)。
 
 ## 文档
 

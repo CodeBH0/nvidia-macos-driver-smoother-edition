@@ -11,3 +11,5 @@
 | NVIDIA 固件 | 来源为 NVIDIA 官方驱动软件包，许可保存在 `licenses/NVIDIA-firmware-LICENCE.txt` |
 
 完整的上游来源核查随基线提交保留，可通过 `git show 45040e97:docs/PROVENANCE.md` 查看。发行物随包附带源码树中的许可与署名。
+
+完整实验包中用于解码 AIR 的 LLVM 运行库以独立构建产物加入，附带 LLVM 项目许可证。包内安装与卸载复用本仓库继承自 NullMoth 的脚本。发行结构参考 [HighDelay 的 NVK fork](https://github.com/HighDelay/nvidia-macos-driver-nvk)。

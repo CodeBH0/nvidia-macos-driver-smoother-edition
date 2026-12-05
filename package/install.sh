@@ -16,6 +16,9 @@ K=/System/Library/Kernels/kernel
 KARG=(--allow-missing-kdk); [ -f "$K" ] && KARG+=(--kernel "$K")
 KB=/System/Library/KernelCollections/BootKernelExtensions.kc
 KS=/System/Library/KernelCollections/SystemKernelExtensions.kc
+APPLE_EXT=/Library/Apple/System/Library/Extensions
+APPLE_REPO=()
+[ ! -d "$APPLE_EXT" ] || APPLE_REPO=(--repository "$APPLE_EXT")
 BK=""; LOCKDIR=/Library/NullMoth/install.lock; LOCK_HELD=0; LOCK_RELEASE_OK=1; LOCK_ID=""
 INSTALLING=0; NEWKC=""; STAGE=""
 release_install_lock() {
@@ -91,7 +94,7 @@ recover_stale_guard() {
   fi
   echo "   NOTE: an earlier install was interrupted and left its guard behind; recovering it"
   if [ -e "$g/installing" ]; then
-    case "$bk" in /Library/NullMoth/backup-*) ;; *) die "an interrupted install had changed driver files and its backup is not recorded; use Remove NVIDIA driver, then install again (no driver changes made)";; esac
+    case "$bk" in /Library/NullMoth/backup-*|/Library/NullMoth/backups/trials/*-smoother-edition-full-install) ;; *) die "an interrupted install had changed driver files and its backup is not recorded; use Remove NVIDIA driver, then install again (no driver changes made)";; esac
     [ -d "$bk" ] && [ ! -L "$bk" ] || die "the interrupted install's backup $bk is missing; use Remove NVIDIA driver, then install again (no driver changes made)"
     BK=$bk
     if ! rollback_install; then : > "$g/restore-incomplete"; die "restoring the interrupted install failed; its backup is kept at $bk"; fi
@@ -326,7 +329,7 @@ kmutil_blocker() {  # <kmutil log> <extensions folder>: prints a sentence for th
     [ -f "$x/Contents/Info.plist" ] || continue
     [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$x/Contents/Info.plist" 2>/dev/null)" = "$id" ] && { path=$x; break; }
   done
-  printf '%s needs %s, which this macOS does not have, so macOS cannot build a kernel collection while it is there. It is not part of this driver. Move %s out of %s (or load it from OpenCore instead), then run 1401 again' \
+  printf '%s needs %s, which this macOS does not have, so macOS cannot build a kernel collection while it is there. It is not part of this driver. Move %s out of %s (or load it from OpenCore instead), then run install.sh again' \
     "$id" "$dep" "${path:-the kext with that identifier}" "$ext"
 }
 step "3. test kernel collection"
@@ -339,7 +342,7 @@ if [ "$PRIMARY" = 1 ]; then
 fi
 # macOS 26 kmutil silently skips kexts not owned by root ("No binaries or codeless kexts were provided").
 chown -R root:wheel "$T/repo" && chmod -R go-w "$T/repo" || die "preflight kext permissions"
-kmutil create -n aux --volume-root / ${KARG[@]+"${KARG[@]}"} -B $KB -S $KS --repository "$T/repo" -A "$T/aux.kc" -z >"$T/kmutil.log" 2>&1 || { tail -20 "$T/kmutil.log"; why=$(kmutil_blocker "$T/kmutil.log" "$EXT"); die "test kernel collection build failed${why:+: $why}"; }
+kmutil create -n aux --volume-root / ${KARG[@]+"${KARG[@]}"} -B $KB -S $KS ${APPLE_REPO[@]+"${APPLE_REPO[@]}"} --repository "$T/repo" -A "$T/aux.kc" -z >"$T/kmutil.log" 2>&1 || { tail -20 "$T/kmutil.log"; why=$(kmutil_blocker "$T/kmutil.log" "$EXT"); die "test kernel collection build failed${why:+: $why}"; }
 [ -s "$T/aux.kc" ] || die "test kernel collection build produced no output"
 INS=$(kmutil inspect -a x86_64 -A "$T/aux.kc" 2>/dev/null) || die "cannot inspect the test kernel collection"
 for k in $KEXTS; do printf '%s\n' "$INS" | grep -oE '(com\.nullmoth\.[A-Za-z0-9]+|org\.hackintosh\.experimental\.NVPrimarySelector)' | grep -Fxq "$(primary_bundle_id "$k")" || { tail -20 "$T/kmutil.log"; die "kmutil refused com.nullmoth.$k (log above)"; }; done
@@ -359,7 +362,14 @@ if [ ! -d "$FWSRC" ]; then
   FWSRC="$T/fw"
 fi
 
-BK=$(mktemp -d "/Library/NullMoth/backup-$(date +%Y%m%d-%H%M%S).XXXXXX") && [ -n "$BK" ] && [ -d "$BK" ] || die "create unique backup directory"
+BACKUP_TRIALS=/Library/NullMoth/backups/trials
+mkdir -p "$BACKUP_TRIALS" || die "create the trial backup directory"
+require_install_directory /Library/NullMoth/backups
+require_install_directory "$BACKUP_TRIALS"
+BK="$BACKUP_TRIALS/$(date +%Y%m%d-%H%M%S)-smoother-edition-full-install"
+mkdir -m 755 "$BK" || die "create the full-install backup"
+printf 'TIER=trials\nPROJECT=smoother-edition\nSCOPE=all\nSTATUS=active\nPINNED=0\n' > "$BK/MANIFEST.txt" || die "record the backup"
+chmod 644 "$BK/MANIFEST.txt" || die "set backup manifest permissions"
 [ "${CHECK:-0}" = 1 ] || printf 'bk=%s\n' "$BK" >> "$LOCKDIR/owner" || die "cannot record the backup in the installer guard"
 step "4. back up what is there now -> $BK"
 printf '%s\n' "$BUILD" > "$BK/macos-build" || die "record backup macOS build"
@@ -495,7 +505,7 @@ done
 chown -R _windowserver:wheel "$GB/nvmtl/aircache" "$GB/nvmtl/spvcache" || die "shader cache owner"
 chmod 0755 "$GB/nvmtl/aircache" "$GB/nvmtl/spvcache" || die "shared shader cache permissions"
 NEWKC="$KC.nullmoth-install-new"; rm -f "$NEWKC"
-kmutil create -n aux --volume-root / ${KARG[@]+"${KARG[@]}"} -B $KB -S $KS --repository "$EXT" -A "$NEWKC" -z >"$T/kmutil2.log" 2>&1 || die "live kernel collection build failed (restore from $BK)"
+kmutil create -n aux --volume-root / ${KARG[@]+"${KARG[@]}"} -B $KB -S $KS ${APPLE_REPO[@]+"${APPLE_REPO[@]}"} --repository "$EXT" -A "$NEWKC" -z >"$T/kmutil2.log" 2>&1 || die "live kernel collection build failed (restore from $BK)"
 [ -s "$NEWKC" ] || die "live kernel collection build produced no output (restore from $BK)"
 INS=$(kmutil inspect -a x86_64 -A "$NEWKC" 2>/dev/null) || die "cannot inspect the new kernel collection (restore from $BK)"
 for k in $KEXTS; do printf '%s\n' "$INS" | grep -oE '(com\.nullmoth\.[A-Za-z0-9]+|org\.hackintosh\.experimental\.NVPrimarySelector)' | grep -Fxq "$(primary_bundle_id "$k")" || die "com.nullmoth.$k missing from the new collection (restore from $BK)"; done
@@ -789,7 +799,7 @@ if [ "${NULLMOTH_GPU_BOOST:-0}" = 1 ]; then
     echo "   NOTE: this package's SHA256SUMS does not cover the boost daemon; it was skipped."
   fi
 else
-  echo "   The GPU boost switch is optional: install with sudo env NULLMOTH_GPU_BOOST=1 ./install.sh (turn it on or off later from the Mac app)."
+  echo "   The GPU boost switch is optional: install with sudo env NULLMOTH_GPU_BOOST=1 ./install.sh (from the manual package)."
 fi
 
 echo; echo "Done. Reboot now: sudo shutdown -r now"
@@ -800,4 +810,4 @@ if [ "$ALLOWED" = "$(echo $KEXTS | wc -w | tr -d ' ')" ]; then
 else
   echo "If macOS asks, allow the extensions in System Settings > Privacy & Security, then reboot once more."
 fi
-echo "Undo: sudo ./uninstall.sh $BK"
+echo "Uninstall: sudo ./uninstall.sh"

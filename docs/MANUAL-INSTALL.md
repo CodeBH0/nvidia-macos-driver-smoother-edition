@@ -1,6 +1,6 @@
-# 手动安装与恢复
+# 增量包手动安装与恢复
 
-> 真机手动更新与恢复，此版本未做测试。
+> 增量包已在 RTX 4060 Laptop、macOS 26.7.1（25G241）完成安装和回退验收。全新安装可查阅 [完整包实验版](FULL-INSTALL.md)。
 
 本包是 NullMoth v3.1 的手动更新包。先确认现有 v3.1 能正常启动并加载 Metal。更新沿用现有的 OpenCore 设置、620.70.06 固件、插件资源、配置文件及 Allow List。
 
@@ -24,12 +24,25 @@ cd smoother-edition
 
 逐个移除已备份的旧 kext，再用 `sudo ditto 源 目标` 拷入整个新 bundle。插件只替换表中的三个文件。现有部署若也在 `nvmtl/` 保存翻译器副本，更新为同一版本。安装文件归 `root:wheel` 所有，目录与可执行文件使用 `0755`，普通数据文件可由系统读取。
 
-替换插件内的二进制后重新签名 bundle，然后重建辅助内核集合。
+替换插件内的二进制后重新签名 bundle，然后使用真机验收采用的 `kmutil create` 重建 AuxKC。若系统没有 `/Library/Apple/System/Library/Extensions`，省略对应的 `-r` 参数。
 
 ```sh
 sudo codesign --force --sign - /Library/GPUBundles/NVMTLDriver.bundle
 codesign --verify --deep --strict /Library/GPUBundles/NVMTLDriver.bundle
-sudo kmutil install --volume-root / --update-all
+sudo kmutil create -n aux --volume-root / --allow-missing-kdk \
+  --kernel /System/Library/Kernels/kernel \
+  -B /System/Library/KernelCollections/BootKernelExtensions.kc \
+  -S /System/Library/KernelCollections/SystemKernelExtensions.kc \
+  -r /Library/Extensions -r /Library/Apple/System/Library/Extensions \
+  -A /Library/KernelCollections/AuxiliaryKernelExtensions.smoother.kc -z
+kmutil inspect -a x86_64 -A /Library/KernelCollections/AuxiliaryKernelExtensions.smoother.kc
+```
+
+确认新集合包含 NVRM、NVRMFB、NVRMAGDC、NVAccel，以及原集合中所需的其他扩展，然后替换 AuxKC。
+
+```sh
+sudo chmod 644 /Library/KernelCollections/AuxiliaryKernelExtensions.smoother.kc
+sudo mv -f /Library/KernelCollections/AuxiliaryKernelExtensions.smoother.kc /Library/KernelCollections/AuxiliaryKernelExtensions.kc
 ```
 
 若系统设置提示批准内核扩展，按提示处理。确认内核集合建立成功后重启。用 `kmutil showloaded --list-only` 和 `system_profiler SPDisplaysDataType` 检查。

@@ -7,13 +7,34 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH
 # the NVIDIA driver and the audio driver it carries (install.sh puts NMXAudio in on macOS 26). The AMD/Intel GPU and
 # NPU drivers are separate products with their own uninstallers, and removing another product's kext from this one
 # would take out a driver the user still wants.
-KEXTS="NVRM NVAccel NVRMFB NVRMAGDC NVPrimarySelector NMXAudio NMIntelFB NMGopFB"; EXT=/Library/Extensions; GB=/Library/GPUBundles
+KEXTS="NVRM NVAccel NVRMFB NVRMAGDC NVPrimarySelector NMXAudio NMIntelFB NMGopFB"
+if [ -f "$(dirname "$0")/air-runtime-probe.bc" ]; then
+  KEXTS="NVRM NVAccel NVRMFB NVRMAGDC"
+fi
+EXT=/Library/Extensions; GB=/Library/GPUBundles
 KC=/Library/KernelCollections/AuxiliaryKernelExtensions.kc
 K=/System/Library/Kernels/kernel
 KARG=(--allow-missing-kdk); [ -f "$K" ] && KARG+=(--kernel "$K")   # without a matching Kernel Debug Kit, kmutil needs --allow-missing-kdk
 KB=/System/Library/KernelCollections/BootKernelExtensions.kc
 KS=/System/Library/KernelCollections/SystemKernelExtensions.kc
+APPLE_EXT=/Library/Apple/System/Library/Extensions
+APPLE_REPO=()
+[ ! -d "$APPLE_EXT" ] || APPLE_REPO=(--repository "$APPLE_EXT")
 REMOVING=0; RB=""; NEWKC=""; REMOVE_KC=0; CANDIDATE=""
+contains_removed_kext() {
+  local collection=$1 name identifier
+  local ids
+  ids=$(printf '%s\n' "$collection" |
+    grep -oE 'com\.nullmoth\.[A-Za-z0-9]+|org\.hackintosh\.experimental\.NVPrimarySelector' || true)
+  for name in $KEXTS; do
+    case "$name" in
+      NVPrimarySelector) identifier=org.hackintosh.experimental.NVPrimarySelector ;;
+      *) identifier=com.nullmoth.$name ;;
+    esac
+    printf '%s\n' "$ids" | grep -Fxq "$identifier" && return 0
+  done
+  return 1
+}
 rollback_removal() {
   local failed=0 k b
   for k in $KEXTS; do [ ! -e "$RB/$k.kext" ] || ditto "$RB/$k.kext" "$EXT/$k.kext" || failed=1; done
@@ -57,6 +78,9 @@ left=$(find "$EXT" -maxdepth 1 -name '*.kext' 2>/dev/null | while read -r x; do
   n=$(basename "$x" .kext); if [[ " $KEXTS " == *" $n "* ]]; then continue; fi
   [ -d "$x/Contents/MacOS" ] && echo "$x"
   done | wc -l | tr -d ' ')
+if [ -d "$APPLE_EXT" ] && [ -n "$(find "$APPLE_EXT" -maxdepth 1 -name '*.kext' -print -quit)" ]; then
+  left=$((left + 1))
+fi
 if [ "$left" = 0 ]; then
   REMOVE_KC=1
 else
@@ -68,10 +92,10 @@ else
     cp -Rp "$x" "$RB/repo/" || die "cannot stage $n for the removal collection"
   done
   NEWKC="$KC.nullmoth-remove-new"; rm -f "$NEWKC" || die "cannot clear the removal candidate"
-  kmutil create -n aux --volume-root / ${KARG[@]+"${KARG[@]}"} -B $KB -S $KS --repository "$RB/repo" -A "$NEWKC" -z >/dev/null 2>&1 || die "kmutil could not rebuild the collection"
+  kmutil create -n aux --volume-root / ${KARG[@]+"${KARG[@]}"} -B $KB -S $KS ${APPLE_REPO[@]+"${APPLE_REPO[@]}"} --repository "$RB/repo" -A "$NEWKC" -z >/dev/null 2>&1 || die "kmutil could not rebuild the collection"
   [ -s "$NEWKC" ] || die "kmutil produced no removal collection"
   INS=$(kmutil inspect -a x86_64 -A "$NEWKC" 2>/dev/null) || die "cannot inspect the removal collection"
-  printf '%s\n' "$INS" | grep -Eq 'com\.nullmoth|org\.hackintosh\.experimental\.NVPrimarySelector' && die "the removal collection still lists the NVIDIA driver or selector"
+  contains_removed_kext "$INS" && die "the removal collection still lists the NVIDIA driver or selector"
   # Other processes can move or delete files in /Library/KernelCollections between this check and the publish below.
   # A private copy of the verified collection lets the publish go ahead when the candidate there is gone.
   cp -p "$NEWKC" "$RB/removal-candidate.kc" || die "cannot keep a copy of the removal collection"
@@ -123,7 +147,7 @@ else
 fi
 if [ -f "$KC" ]; then
   FINAL_INS=$(kmutil inspect -a x86_64 -A "$KC" 2>/dev/null) || die "cannot verify the published removal collection"
-  printf '%s\n' "$FINAL_INS" | grep -Eq 'com\.nullmoth|org\.hackintosh\.experimental\.NVPrimarySelector' && die "the kernel collection still lists the NVIDIA driver or selector"
+  contains_removed_kext "$FINAL_INS" && die "the kernel collection still lists the NVIDIA driver or selector"
 fi
 REMOVING=0
 rm -rf "$RB"
