@@ -5,6 +5,7 @@
  */
 
 #include "nvmtl_game_priority.h"
+#include "nvmtl_devtmp.h"
 #include "nvmtl_avail.h"
 #include <dlfcn.h>
 #include <notify.h>
@@ -30,7 +31,7 @@ extern _Atomic uint64_t gProbeIcHit2, gProbeIcMiss2, gProbeImportNs;   /* NVMTLD
 static void nvmtl_probe_dump(void) {
     uint64_t ps = atomic_load(&gProbePasses), d = atomic_load(&gProbeDraws), px = atomic_load(&gProbePx);
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
-    char path[64]; snprintf(path, sizeof path, "/tmp/nvmtl-probe-%d.txt", (int)getpid());
+    char path[64]; snprintf(path, sizeof path, NVMTL_DEVTMP("/tmp/nvmtl-probe-%d.txt"), (int)getpid());
     FILE *f = fopen(path, "w");
     if (f) { fprintf(f, "%.3f %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n", ts.tv_sec + ts.tv_nsec / 1e9, ps, d, px,
                      (unsigned long long)atomic_load(&gProbeSubs), (unsigned long long)(atomic_load(&gProbeEndNs)/1000),
@@ -59,7 +60,7 @@ void nvmtl_probe_slow(const char *what, uint64_t ns) {
     const unsigned k = atomic_fetch_add(&n, 1);
     if (k > 4000) return;
     struct timespec rt; clock_gettime(CLOCK_REALTIME, &rt);
-    char path[64]; snprintf(path, sizeof path, "/tmp/nvmtl-slow-%d.log", (int)getpid());
+    char path[64]; snprintf(path, sizeof path, NVMTL_DEVTMP("/tmp/nvmtl-slow-%d.log"), (int)getpid());
     FILE *f = fopen(path, "a");
     if (!f) return;
     fprintf(f, "%lld.%06ld %llu %s %llu\n", (long long)rt.tv_sec, rt.tv_nsec / 1000,
@@ -326,7 +327,7 @@ static uint64_t nvmtl_vk_headroom_eff(uint64_t bud, int measured)
 // of the heap was ours. Default 0 keeps the advertised value unchanged until a
 // reserve is proven for the whole desktop; NVMTL_WS_RESERVE_MB sets it.
 // Default: 29% of the card. The formula above moves with the memory budget at the moment of the query, which is the
-// desktop's footprint at that boot: measured 11-02 on the same card and stack, 5748-5830 MB advertised on two boots and
+// desktop's footprint at that boot: measured on the same card and stack, 5748-5830 MB advertised on two boots and
 // 6444-6525 MB on five others. Above ~6.4 GB the game sized its heaps at 4.8 GB instead of 0.75 GB, VRAM read 6.2 GB
 // used before the first scene, and the first scene frame faulted; at 5.7-5.8 GB it ran clean, and ray-tracing pipelines
 // were still created at that figure. 29% of 8151 MB caps the recommendation at 5787 MB, inside the clean band,
@@ -609,7 +610,7 @@ static void *nvmtl_rp_shape_variant(nvk_pipeline *p, uint32_t load, uint32_t prm
 static PFN_vkGetInstanceProcAddr pvkGetInstanceProcAddr; static PFN_vkCreateInstance pvkCreateInstance;
 // Chrome's GPU process (and other sandboxed renderers) may not read sysctl hw.memsize, so the driver's
 // sysconf(_SC_PHYS_PAGES) returns -1 there; NVK then fails "Failed to query total system memory", the device never comes
-// up and the app has no Metal device (measured 10-12: Chrome on an RTX 5060 had no WebGL with its GPU sandbox on, and
+// up and the app has no Metal device (observed with Chrome on an RTX 5060, which had no WebGL with its GPU sandbox on, and
 // WebGL on the GPU with it off). The kernel's host_info answers the same number through a Mach call sandboxes allow.
 #include "nvmtl_fd_token.h"
 static long nvmtl_sysconf(int name)
@@ -824,7 +825,7 @@ static int nvmtl_narrow_deps(void)
     if (wide < 0 || now - t0 > 250000000ull) {
         const char *e = getenv("NVMTL_WIDE_DEPS");
         const int envw = e && e[0] == '1';
-        wide = envw || access("/tmp/nvmtl-wide-deps", F_OK) == 0;
+        wide = envw || access(NVMTL_DEVTMP("/tmp/nvmtl-wide-deps"), F_OK) == 0;
         t0 = now;
     }
     return !wide;
@@ -1153,13 +1154,8 @@ static VkBool32 VKAPI_PTR nvmtl_vkmsg_cb(VkDebugUtilsMessageSeverityFlagBitsEXT 
     const char *b = strrchr(id, '/'); b = b ? b + 1 : id;
     char t[600]; snprintf(t, sizeof t, "nvk-reason: %s %s: %s", (sev & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) ? "E" : "W", b, m);
     for (char *c = t; *c; c++) if ((unsigned char)*c < 0x20) *c = ' ';
-    extern const char *nvmtl_log_path(void);
-    FILE *f = fopen(nvmtl_log_path(), "a");
-    if (f) {
-        if (rep) fprintf(f, "pid %d NVMTL: %s   [logged %llu times now%s]\n", getpid(), t, (unsigned long long)rep, full ? ", table full" : "");
-        else     fprintf(f, "pid %d NVMTL: %s%s\n", getpid(), t, full ? "   [table full]" : "");
-        fclose(f);
-    }
+    if (rep) nvmtl_logf("pid %d NVMTL: %s   [logged %llu times now%s]\n", getpid(), t, (unsigned long long)rep, full ? ", table full" : "");
+    else     nvmtl_logf("pid %d NVMTL: %s%s\n", getpid(), t, full ? "   [table full]" : "");
     return VK_FALSE;
 }
 static int nvmtl_vkmsg_off_by_env(void) { const char *e = getenv("NVMTL_NVK_MESSAGES"); return e && !strcmp(e, "0"); }
@@ -2365,8 +2361,11 @@ int nvmtl_vk_buffer_import_host(void *ptr, size_t size, nvk_buffer *out)
     VkImportMemoryHostPointerInfoEXT imp = { VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT, &mafi,
                                              VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, imp_ptr };
     VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imp, imp_size, (uint32_t)mt };
-    if (nvmtl_opaque_AllocateMemory(g_dev, &mai, NULL, &out->mem) != VK_SUCCESS) {
-        nvlog("vk: vkAllocateMemory refused the imported host pointer %p (%zu bytes, memory type %d)", imp_ptr, imp_size, mt);
+    const VkResult imported = nvmtl_opaque_AllocateMemory(g_dev, &mai, NULL, &out->mem);
+    if (imported != VK_SUCCESS) {
+        // result code, the alignment the driver demands and where this pointer sits in a page: #667 only had the pointer
+        nvlog("vk: vkAllocateMemory refused the imported host pointer %p (%zu bytes, memory type %d, VkResult %d, required alignment %zu, "
+              "offset in page 0x%lx)", imp_ptr, imp_size, mt, (int)imported, (size_t)g_host_align, (unsigned long)((uintptr_t)imp_ptr & 0xfff));
         pvkDestroyBuffer(g_dev, (VkBuffer)out->buf, NULL); out->buf = NULL; out->mem = NULL; return -1; }
     if (pvkBindBufferMemory(g_dev, (VkBuffer)out->buf, (VkDeviceMemory)out->mem, bind_off) != VK_SUCCESS) {
         nvlog("vk: vkBindBufferMemory refused the imported allocation (off %zu)", bind_off);
@@ -2719,7 +2718,7 @@ static int nvmtl_vk_vram_wall0(uint64_t want, uint64_t *freev_out, uint64_t *bud
 // The working set the app is told to budget against. Default: the budget less the allocator's headroom and the
 // non-image reserve, filled to NVMTL_WS_FILL_PCT (92%) - the figure every clean benchmark run advertised (5.7 GB of
 // 8 GB on the measured card). NVMTL_WS_FULL=1 advertises the whole budget instead (min of budget and card), as the
-// ray-tracing batch did: measured 11-02, that figure (6.5 GB) made the game size its heaps at 4.8 GB instead of
+// ray-tracing batch did: measured, that figure (6.5 GB) made the game size its heaps at 4.8 GB instead of
 // 0.75 GB, VRAM read 6.2 GB used at the first image census, and the first scene frame's compute chain faulted at the
 // same address in five runs; with the default figure the same stack ran the whole benchmark clean.
 static int nvmtl_ws_full_on(void)
@@ -6755,7 +6754,7 @@ int nvmtl_vk_compute_pipeline_create(const void *cs, size_t n, nvk_pipeline *out
 static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size_t n, uint32_t flags, nvk_pipeline *out);
 // A module that indexes a heap binding the heap was not created with (NVMTL_NO_HEAP_STORAGE=1 keeps two bindings,
 // NVMTL_NO_ARGBUF_SAMPLERS=1 one) reads its descriptor past the end of the set's descriptor memory: a garbage image
-// descriptor, and a store through it is a channel fault at whatever address the garbage names (measured 11-02: the same
+// descriptor, and a store through it is a channel fault at whatever address the garbage names (measured: the same
 // address in five runs). Such a pipeline is refused here, before it can run, and the log names it.
 static int nvmtl_heap_binding_refused(const void *p, size_t n, const char *what)
 {
@@ -7985,7 +7984,7 @@ static void nvmtl_opt_poll_cb(void)
     if (now < due || !atomic_compare_exchange_strong(&next, &due, now + 250000000ull)) return;
     const int pid = (int)getpid();
     char mp[96];
-    int fcm = nvmtl_ws_opt_on("areaclear") ? 1 : (access("/tmp/nvmtl-no-fullclear", F_OK) == 0 ? 2 : 0);
+    int fcm = nvmtl_ws_opt_on("areaclear") ? 1 : (access(NVMTL_DEVTMP("/tmp/nvmtl-no-fullclear"), F_OK) == 0 ? 2 : 0);
     if (fcm != atomic_exchange_explicit(&g_opt_fcmode, fcm, memory_order_relaxed))
         nvlog("opt: fullclear mode -> %d (0=whole, 1=area-clear, 2=discard)", fcm);
     int ndw = nvmtl_ws_opt_on("nodwit");
@@ -8398,7 +8397,7 @@ static int nvmtl_vk_cmd_begin_pass_body(nvk_cmdbuf *c, const nvk_pass *ps, nvk_p
     c->in_rp = 1;
     for (uint32_t i = 0; i < NVMTL_NCOL; i++) c->fetchview[i] = (i < ncol && cf[i]) ? ps->colview[i] : NULL;
     { static int nonop = -1;
-      if (nonop < 0) nonop = access("/tmp/nvmtl-pass-nonop", F_OK) == 0;
+      if (nonop < 0) nonop = access(NVMTL_DEVTMP("/tmp/nvmtl-pass-nonop"), F_OK) == 0;
       if (!nonop) {
         if (p->pipe) nvmtl_vk_cmd_bind_pipeline(c, p);
         if (!c->skip_def_vp) nvmtl_vk_cmd_set_viewport(c, 0.0f, 0.0f, (float)ps->w, (float)ps->h, 0.0f, 1.0f);
@@ -9105,7 +9104,7 @@ int nvmtl_pt_armed_poll(void)
 {
 #if !NVMTL_RELEASE
     if (g_pt_left <= 0) {
-        char req[64]; snprintf(req, sizeof req, "/tmp/nvmtl-passtime-request-%d", (int)getpid());
+        char req[64]; snprintf(req, sizeof req, NVMTL_DEVTMP("/tmp/nvmtl-passtime-request-%d"), (int)getpid());
         struct stat st;
         /* Arm only when the request file is new or changed. A _windowserver process cannot unlink a
            file another user created in sticky /tmp, so a file left behind must not re-arm forever
@@ -9114,7 +9113,7 @@ int nvmtl_pt_armed_poll(void)
             if ((uint64_t)st.st_ino != g_pt_seen_ino || mt != g_pt_seen_mt) {
                 g_pt_seen_ino = (uint64_t)st.st_ino; g_pt_seen_mt = mt;
                 unlink(req); g_pt_left = 400; nvlog("passtime: ARMED for 400 passes (pid target)"); } }
-        else if (access("/tmp/nvmtl-passtime-request", F_OK) == 0) { unlink("/tmp/nvmtl-passtime-request"); g_pt_left = 400; nvlog("passtime: ARMED for 400 passes"); }
+        else if (access(NVMTL_DEVTMP("/tmp/nvmtl-passtime-request"), F_OK) == 0) { unlink(NVMTL_DEVTMP("/tmp/nvmtl-passtime-request")); g_pt_left = 400; nvlog("passtime: ARMED for 400 passes"); }
     }
 #endif
     return g_pt_left > 0;
@@ -9508,7 +9507,7 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
     if (c->pt_pool && c->pt_n) {
         uint64_t r[256] = {0}; const unsigned n = c->pt_n;
         if (pvkGetQueryPoolResults(g_dev, (VkQueryPool)c->pt_pool, 0, 2 * n, sizeof(uint64_t) * 2 * n, r, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
-            static FILE *pf; if (!pf) { char fp[512]; snprintf(fp, sizeof fp, "/tmp/nvmtl-passtime-%d.log", (int)getpid()); pf = fopen(fp, "a"); }
+            static FILE *pf; if (!pf) { char fp[512]; snprintf(fp, sizeof fp, NVMTL_DEVTMP("/tmp/nvmtl-passtime-%d.log"), (int)getpid()); pf = fopen(fp, "a"); }
             const double us = g_lim.timestampPeriod / 1000.0; const uint64_t mask = g_timestamp_bits >= 64 ? ~0ull : ((1ull << g_timestamp_bits) - 1);
             const uint64_t seq = ++g_pt_seq;
             for (unsigned i = 0; pf && i < n; i++) {
@@ -11089,7 +11088,7 @@ void nvmtl_rt_census(void)
     pthread_mutex_lock(&g_rt_count_lock);
     for (int i = 0; i < NVMTL_RT_COUNTERS; i++) snap[i] = nvmtl_rt_count[i];
     pthread_mutex_unlock(&g_rt_count_lock);
-    FILE *lg = fopen(nvmtl_log_path(), "a");
+    FILE *lg = nvmtl_log_begin();
     if (!lg) return;
     fprintf(lg, "pid %d NVMTL: RTCENSUS", getpid());
     for (int i = 0; i < NVMTL_RT_COUNTERS; i++) fprintf(lg, " %s=%llu", name[i], snap[i]);
@@ -11104,7 +11103,7 @@ void nvmtl_rt_census(void)
             (unsigned long long)(bm - bg), (unsigned long long)bm,
             (unsigned long long)(im - ig), (unsigned long long)(held >> 20),
             (unsigned long long)g_bind_lost, (unsigned long long)(g_bind_lost_bytes >> 20));
-    fclose(lg);
+    nvmtl_log_end(lg);
 }
 
 int nvmtl_vk_cmd_convert_instances(nvk_cmdbuf *c, const nvmtl_convinst_args *args)

@@ -18,6 +18,14 @@ if [ -d "$ROOT/$V" ]; then
   vw=$(shasum -a 256 "$ROOT/$V/libvulkan.1.dylib" 2>/dev/null | cut -d' ' -f1)
   grep -qE "^$vw  (\./)?$V/libvulkan.1.dylib\$" "$ROOT/SHA256SUMS" 2>/dev/null || { echo "STOP: SHA256SUMS has no matching line for the Vulkan loader"; fail=1; }
 fi
+# The macOS libdrm for NVK's nouveau backend is optional (package/stage_nouveau_libdrm.sh); a package that carries it must have it right
+NV="Library/NullMoth/nouveau"
+if [ -d "$ROOT/$NV" ]; then
+  lipo -archs "$ROOT/$NV/libdrm.2.dylib" 2>/dev/null | grep -qx x86_64 || { echo "STOP: $NV/libdrm.2.dylib is missing or not x86_64"; fail=1; }
+  [ -s "$ROOT/licenses/libdrm-MIT-LICENSE.txt" ] || { echo "STOP: licenses/libdrm-MIT-LICENSE.txt is missing (the MIT licence travels with libdrm)"; fail=1; }
+  dw=$(shasum -a 256 "$ROOT/$NV/libdrm.2.dylib" 2>/dev/null | cut -d' ' -f1)
+  grep -qE "^$dw  (\./)?$NV/libdrm.2.dylib\$" "$ROOT/SHA256SUMS" 2>/dev/null || { echo "STOP: SHA256SUMS has no matching line for libdrm.2.dylib"; fail=1; }
+fi
 # The Ryzen power parts (package/stage_nmsmn.sh): required, so a release cannot go out without them. The kext is carried only
 # (install.sh never loads it; the Mac app installs it on request), the RyzenAdj build must be the one the app pins.
 N="Library/NullMoth/kexts/NMSMN.kext"; R="Library/NullMoth/ryzenadj/ryzenadj"
@@ -30,6 +38,12 @@ else
     w=$(shasum -a 256 "$ROOT/$f" | cut -d' ' -f1)
     grep -qE "^$w  (\./)?$f\$" "$ROOT/SHA256SUMS" 2>/dev/null || { echo "STOP: SHA256SUMS has no matching line for $f"; fail=1; }
   done < <(cd "$ROOT" && find "$N" "Library/NullMoth/ryzenadj" -type f | LC_ALL=C sort)
+fi
+# The plugin must be the release flavour: the dev flavour reads request files in /tmp and writes frame dumps there.
+PLUG="$ROOT/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver"
+# (install.sh refuses a package with no plugin at all, so a missing file is not repeated here.)
+if [ -f "$PLUG" ] && { ! LC_ALL=C grep -aq 'NVMTL_FLAVOR=release' "$PLUG" || LC_ALL=C grep -aq 'NVMTL_FLAVOR=dev' "$PLUG"; }; then
+  echo "STOP: NVMTLDriver is not a release build (no NVMTL_FLAVOR=release marker)"; fail=1
 fi
 # The plugin's AIR decoder must be the package's own (build/build_air_dis.sh).
 [ -x "$ROOT/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/nvmtl-air-dis" ] || { echo "STOP: the plugin bundle lacks nvmtl-air-dis"; fail=1; }

@@ -20,7 +20,7 @@ if [ ! -d "$T" ]; then
   for f in "$HERE"/kexts/NVRM/patches/*.patch; do
     ok=0
     for root in "" "src/nvidia-modeset"; do
-      ( cd "$T/$root" && patch -p1 --fuzz=0 --dry-run < "$f" >/dev/null 2>&1 && patch -p1 --fuzz=0 --no-backup-if-mismatch < "$f" >/dev/null ) && { ok=1; break; }
+      ( cd "$T/$root" && patch -f -p1 --fuzz=0 --dry-run < "$f" >/dev/null 2>&1 && patch -f -p1 --fuzz=0 --no-backup-if-mismatch < "$f" >/dev/null ) && { ok=1; break; }
     done
     [ $ok = 1 ] || { echo "STOP: $(basename "$f") does not apply to $SRC"; rm -rf "$T"; exit 2; }
     basename "$f" >> "$T/.nm-patches"
