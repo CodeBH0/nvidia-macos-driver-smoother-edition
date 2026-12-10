@@ -4,7 +4,7 @@
 
 # NVIDIA macOS Driver — Smoother Edition
 
-这是基于 NullMoth NVIDIA macOS Driver v3.1（`45040e97`）的个人性能优化 fork。驱动面向 x86_64 macOS 上的 NVIDIA GeForce Turing 及更新架构。性能验证主要在 RTX 4060 Laptop、macOS 26.7.1 和 3200×2000 HiDPI 内屏上完成。上游硬件记录见 [显卡支持](docs/CARD-SUPPORT.md)。
+这是基于 NullMoth NVIDIA macOS Driver v3.4.1（`f2ca179`）的个人性能优化 fork。驱动面向 x86_64 macOS 上的 NVIDIA GeForce Turing 及更新架构。性能验证主要在 RTX 4060 Laptop、macOS 26.7.1 和 3200×2000 HiDPI 内屏上完成。上游硬件记录见 [显卡支持](docs/CARD-SUPPORT.md)。
 
 ## AI 协作开发
 
@@ -21,8 +21,8 @@
 
 V1.1 基线是基于 NullMoth v3.1 的早期日用优化版。该版修复了 bindless 纹理同步导致的桌面马赛克，默认启用 WindowServer 快速路径、NVK 虚拟地址复用和 NVRM 只读页固定回退（`debug.nvrm_upin_ro=1`）。
 
-- **165 Hz 平均帧率测试**。V1.1 为 **81.4–81.9 FPS**，WindowServer 安全模式为 **46.7 FPS**。V1.6 开启内核优化后平均为 **86.77 FPS**。
-- **60 Hz Low 帧测试**。V1.1 的 **1% Low 为 15.72 FPS，5% Low 为 23.03 FPS**。V1.6 在后台媒体转换和持续 GPU 负载下，三轮平均 **1% Low 为 25.54 FPS，5% Low 为 28.31 FPS**。
+- **165 Hz 平均帧率测试**。V1.1 为 **81.4–81.9 FPS**，WindowServer 安全模式为 **46.7 FPS**。V1.6 开启内核优化后平均为 **86.77 FPS**（`p95 22.89 ms`）；同步至上游 **v3.4.1** 后三轮平均 **84.86 FPS**（峰值轮 **94.17 FPS**），长尾帧时间进一步压低至 **p95 19.16 ms / p99 25.19 ms**。
+- **60 Hz Low 帧测试**。V1.1 的 **1% Low 为 15.72 FPS，5% Low 为 23.03 FPS**。V1.6 三轮平均 **1% Low 为 25.54 FPS，5% Low 为 28.31 FPS**（满帧率 `87.6%`）；**v3.4.1** 三轮平均 **53.06 FPS**，**1% Low 为 24.80 FPS（首轮 29.43 FPS），5% Low 为 28.57 FPS**，满帧率提升至 **92.4%**（`p99 34.28 ms`）。
 
 测试条件与各轮数据见 [性能记录](docs/PERFORMANCE.md)。
 
@@ -30,10 +30,10 @@ V1.1 基线是基于 NullMoth v3.1 的早期日用优化版。该版修复了 bi
 
 | tar.gz | 适用场景 | 验证状态 |
 |---|---|---|
-| `smoother-edition.tar.gz` | 已经能正常启动并加载 Metal 的 NullMoth v3.1 环境，手动更新优化组件 | macOS 26.7.1 真机安装和回退通过 |
-| `smoother-edition-full.tar.gz`（实验版） | 全新安装，解压后使用包内 `install.sh` 与 `uninstall.sh` | 暂未经过实机安装或卸载测试 |
+| `smoother-edition-3.4.1.tar.gz` | 已经能正常启动并加载 Metal 的 NullMoth v3.4.1 环境，手动更新优化组件 | macOS 26.7.1 真机安装、165/60 Hz 实测和回退通过 |
+| `smoother-edition-3.4.1-full.tar.gz`（完整包） | 全新安装，解压后使用包内 `install.sh` 与 `uninstall.sh` | 静态与签名校验通过；未做清洁安装或卸载实测 |
 
-增量包只替换优化过的驱动组件；完整包以上游 NullMoth v3.1 完整发行包为底，保留音频、SMN/HDA/GPU kext、Vulkan loader、DLSS/boost 工具和视频编解码库等全部随包组件。两版均提供 macOS 15 和 26 各自的 NVAccel。完整包须先用 1401 配置 EFI 并确认 OpenCore 启动菜单里的恢复入口，再进行清洁安装。安装时会获取 NVIDIA 固件。参阅 [增量包安装与恢复](docs/MANUAL-INSTALL.md) 和 [完整包安装与卸载](docs/FULL-INSTALL.md)。
+增量包只替换优化过的驱动组件；完整包以上游 NullMoth v3.4.1 完整发行包为底，保留音频、SMN/HDA/GPU kext、NMTrustList 模板、Vulkan loader、DLSS/boost 工具和视频编解码库等全部随包组件。两版均提供 macOS 15 和 26 各自的 NVAccel。完整包须先用 1401 配置 EFI 并确认 OpenCore 启动菜单里的恢复入口，再进行清洁安装。安装时会获取 NVIDIA 固件。参阅 [增量包安装与恢复](docs/MANUAL-INSTALL.md) 和 [完整包安装与卸载](docs/FULL-INSTALL.md)。
 
 ## 文档
 

@@ -1,5 +1,13 @@
 # 变更记录
 
+## Smoother Edition · v3.4.1
+
+- 同步上游 NullMoth v3.2–v3.4.1（`f2ca179`）的安全加固与稳定性修复：16 KiB escape 缓冲上限与短读检查、用户页 pin 配额统计、表面共享权限与客户端归属校验、Metal 翻译器/日志串行化加固、AGDC 锁统一与 `NMTrustList` 代码签名白名单支持。
+- 保留全部 Smoother Edition V1.6 性能优化，并将上游 `nvk-boost-apps` 策略合入 `nvk-perf-boost-burst`。
+- 在 `NVRM.cpp` 补齐同进程无锁 `gProcRoots` 归属表，解决独立表面共享连接 `surfVramFd` 被单连接归属校验拦截导致的零拷贝翻页退化问题，同时保持跨进程隔离。
+- 将 `NVRMFB` 的 `debug.nvrmfb_flip_latch_auto` 默认值设为 `0`，避免 165 Hz 面板自动切入延迟翻页模式引发帧回退（需 143+ Hz 延迟模式时仍可手动开启）。
+- `uninstall.sh` 完整包分支补齐 `NMTrustList` 移除；发行物以官方 v3.4.1 完整包为底组装增量包与完整包。
+
 ## Smoother Edition · V1.6
 
 - 纳入 LOQ 与 januory 的 3.1 改动，同步 NVRM、NVMTL、AIR 翻译器和视频组件的构建与实现。

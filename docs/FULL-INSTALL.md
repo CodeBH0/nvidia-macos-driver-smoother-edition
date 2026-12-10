@@ -1,8 +1,8 @@
 # 完整包安装与卸载
 
-`smoother-edition-full.tar.gz` 是完整发行包：以上游 NullMoth v3.1 完整包为底，替换本仓库优化的内核驱动、Metal 插件、翻译器、NVK 和 LLVM 运行库，保留其余全部随包组件。包内包含：
+`smoother-edition-3.4.1-full.tar.gz` 是完整发行包：以上游 NullMoth v3.4.1 完整包为底，替换本仓库优化的内核驱动、Metal 插件、翻译器、NVK 和 LLVM 运行库，保留其余全部随包组件。包内包含：
 
-- 四个 NVIDIA kext：NVRM、NVRMFB、NVRMAGDC，以及按 macOS 版本选择的 NVAccel；
+- 四个 NVIDIA kext：NVRM、NVRMFB、NVRMAGDC，以及按 macOS 版本选择的 NVAccel；若携带 `NMTrustList.plist` 模板，安装脚本会自动生成对应的 `NMTrustList.kext` 代码签名白名单；
 - macOS 26 上的 NMXAudio 音频驱动（只有检测到 HD Audio 控制器时才安装）；
 - Metal 插件、AIR 翻译器、打包的 LLVM 运行库和十个视频编解码库；
 - NVK、`libvulkan_nouveau.dylib` 和上游的 Vulkan loader；
@@ -19,7 +19,7 @@
 2. 重启进入同一套 OpenCore，确认启动菜单中出现 **1401: Remove NVIDIA driver**。恢复入口出现后，才可开始清洁安装。
 3. 如果 1401 同时安装了上游驱动，或系统已有其他 NVIDIA 驱动，先用原发行版提供的系统驱动卸载脚本清理，再重启确认这个恢复入口仍在。
 
-使用 1401 的恢复入口会移除驱动并恢复原 OpenCore 配置。若已使用该入口，先重新完成 EFI 配置并确认恢复入口出现。详见 [NullMoth v3.1 的 1401 说明](https://github.com/nullmoth/nvidia-macos-driver/blob/v3.1/README.md#1401-mac-app-recommended)。
+使用 1401 的恢复入口会移除驱动并恢复原 OpenCore 配置。若已使用该入口，先重新完成 EFI 配置并确认恢复入口出现。详见 [NullMoth v3.4.1 的 1401 说明](https://github.com/nullmoth/nvidia-macos-driver/blob/v3.4.1/README.md#1401-mac-app-recommended)。
 
 ## 检查 macOS 与 OpenCore 设置
 
@@ -28,14 +28,14 @@
 - `boot-args` 包含 `nvfb=1 nvaccel=1 nvfbheads=4 -nvkmsnosmooth amfi_get_out_of_my_way=0x1 amfi=0x80 ipc_control_port_options=0`。
 - `csr-active-config` 包含 `0x0A43`（OpenCore Data 示例 `430A0000`），`SecureBootModel` 为 `Disabled`。
 - 在 OpenCore 启用 Lilu 和 AMFIPass。驱动脚本会将四个 NVIDIA kext 装入系统辅助内核集合。
-- PC 上确认 BIOS 的 Above 4G Decoding 已启用、CSM 已关闭。使用 WhateverGreen 的机器按上游说明设置 `gfxrst=4`。具体硬件及 OpenCore 条件见 [NullMoth v3.1 安装说明](https://github.com/nullmoth/nvidia-macos-driver/blob/v3.1/README.md)。
+- PC 上确认 BIOS 的 Above 4G Decoding 已启用、CSM 已关闭。使用 WhateverGreen 的机器按上游说明设置 `gfxrst=4`。具体硬件及 OpenCore 条件见 [NullMoth v3.4.1 安装说明](https://github.com/nullmoth/nvidia-macos-driver/blob/v3.4.1/README.md)。
 
 ## 清洁安装
 
 确认已清理旧驱动，且 OpenCore 菜单中的 1401 恢复入口仍在，再解压并安装完整包。
 
 ```sh
-tar -xzf smoother-edition-full.tar.gz
+tar -xzf smoother-edition-3.4.1-full.tar.gz
 cd pkgroot
 shasum -a 256 --strict -c SHA256SUMS --quiet
 sudo ./install.sh
@@ -59,6 +59,6 @@ sudo ./uninstall.sh
 
 脚本移除驱动和本包安装的运行时文件，包括 macOS 26 上安装的 NMXAudio，更新辅助内核集合。完成后手动重启。若启动后无法使用桌面，可在 OpenCore 菜单选择 **1401: Remove NVIDIA driver**，或通过 `-nvoff` 启动后执行包内卸载脚本。
 
-## 已有 NullMoth v3.1 环境
+## 已有 NullMoth v3.4.1 环境
 
 可直接使用增量包，只替换优化过的驱动组件。见 [增量包手动安装与恢复](MANUAL-INSTALL.md)。

@@ -2,12 +2,12 @@
 
 > 增量包已在 RTX 4060 Laptop、macOS 26.7.1（25G241）完成安装和回退验收。全新安装可查阅 [完整包实验版](FULL-INSTALL.md)。
 
-本包是 NullMoth v3.1 的手动更新包。先确认现有 v3.1 能正常启动并加载 Metal。更新沿用现有的 OpenCore 设置、620.70.06 固件、插件资源、配置文件及 Allow List。
+本包是 NullMoth v3.4.1 的手动更新包。先确认现有 v3.4.1 能正常启动并加载 Metal。更新沿用现有的 OpenCore 设置、620.70.06 固件、插件资源、配置文件及 Allow List。若系统启用了 `NMTrust`（`/Library/Extensions/NMTrustList.kext`），替换 `NVMTLDriver` / `libvulkan_nouveau.dylib` 后须同步更新 `NMTrustList.kext` 的 CDHash 列表再重建 AuxKC。
 
 ## 解压与备份
 
 ```sh
-tar -xzf smoother-edition.tar.gz
+tar -xzf smoother-edition-3.4.1.tar.gz
 cd smoother-edition
 ```
 

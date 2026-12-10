@@ -80,11 +80,11 @@ cp "$OUT/inputs/nvk/libvulkan_nouveau.dylib" "$OUT/fork/Library/GPUBundles/nvmtl
 下载并解压上游完整包，然后组装：
 
 ```sh
-curl -L -o /tmp/nullmoth-3.1.tar.gz \
-  https://github.com/nullmoth/nvidia-macos-driver/releases/download/v3.1/nullmoth-nvidia-3.1.tar.gz
-tar -xzf /tmp/nullmoth-3.1.tar.gz -C /tmp
+curl -L -o /tmp/nullmoth-3.4.1.tar.gz \
+  https://github.com/nullmoth/nvidia-macos-driver/releases/download/v3.4.1/nullmoth-nvidia-3.4.1.tar.gz
+tar -xzf /tmp/nullmoth-3.4.1.tar.gz -C /tmp
 
-bash build/package_complete.sh /tmp/pkgroot "$OUT/fork" smoother-edition-full.tar.gz
+bash build/package_complete.sh /tmp/pkgroot "$OUT/fork" smoother-edition-3.4.1-full.tar.gz
 ```
 
 `package_complete.sh` 会保留上游包里的全部组件，替换本仓库构建的文件，重新签署 `NVMTLDriver.bundle`，生成 `SHA256SUMS`，并运行 `check_package.sh` 和运行时检查。发布前仍应在真机上走一遍安装和卸载；静态校验不能代替真机验证。见 [完整包安装与卸载](docs/FULL-INSTALL.md)。
