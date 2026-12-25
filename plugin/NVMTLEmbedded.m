@@ -435,7 +435,8 @@ void nvmtl_bind_embedded(__unsafe_unretained NVMTLCommandBuffer *cb, uint32_t se
                 nvlog("embedded texture slot %u: bind FAILED", slot);
             void *sv = nvmtl_storage_view_for(cb, t, plan->storage);
             if (sv && !t->_stex) embSurf = YES;   // a twin is copied in and out per encoder: never skip this binding
-            nvmtl_hz_bind_storage(&cb->_c, im, untracked, set, slot, sv);
+            if (nvmtl_hz_bind_storage(&cb->_c, im, untracked, set, slot, sv) == 0 && plan->storage && sv && t->_stex)
+                nvmtl_surf_dirty(cb, t);
         }
     }
     nvmtl_vk_emb_note(&cb->_c, set, (embKeyed && !embSurf) ? (__bridge void *)fn : NULL, embKey, embN);
