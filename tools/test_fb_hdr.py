@@ -13,9 +13,18 @@ acc = (root / 'kexts/NVRM/accel/nvrm-accel.cpp').read_text()
 for need in ['r.supportedDynamicRangeModes |= kIORangeDynamicRangeHDR10', 'if (gHdrOn && fHdrCapable) {',
              '(d.dynamicRange == kIODynamicRangeHDR10) == fHdrActive', 'NvKmsSurfaceMemoryFormatX2B10G10R10',
              'r->flags = fScan30 ? NVRM_VRAM_SCANOUT_30BIT : 0;', 'mc.hdrInfoFrame.eotf = NVKMS_INFOFRAME_EOTF_ST2084',
-             'mc.colorimetry = NVKMS_OUTPUT_COLORIMETRY_BT2100', 'mc.postcompColorPassthrough = NV_TRUE', 'mc.olut.enabled = NV_FALSE',
-             'attribute == kIOFBHDRMetaDataAttribute', 'PE_parse_boot_argn("nvfbhdr"', 'PE_parse_boot_argn("nvfb10bit"']:
+             'mc.colorimetry = NVKMS_OUTPUT_COLORIMETRY_BT2100', 'mc.olut.enabled = NV_FALSE',
+             'attribute == kIOFBHDRMetaDataAttribute', 'PE_parse_boot_argn("nvfbhdr"', 'PE_parse_boot_argn("nvfb10bit"',
+             'PE_parse_boot_argn("nvfb30bitexp"', 'NVRM_FLIP_FLAG_RAW_L10R', 'nvrmHeadCscSwapRB']:
     assert need in fb, 'missing in NVRMFB: ' + need
+# NVKMS rejects postcomp bypass without main-layer precomp bypass, even on a passthrough-capable head (PR #797).
+submit = fb.split('NvBool NVRMNVDAFramebuffer::submitConfig(', 1)[1].split('\n}', 1)[0]
+hdr = submit.split('if (fHdrActive) {', 1)[1].split('if (full)', 1)[0]
+assert 'mc.postcompColorPassthrough = NV_FALSE;' in hdr, 'HDR10 must keep normal composition on the primary layer'
+assert 'vh->flags.postcompColorPassthroughChanged = NV_TRUE;' in submit, 'full mode sets must update passthrough'
+# reflip() must preserve the R/B swap CSC when scanning a raw l10r surface.
+reflip_fn = fb.split('bool NVRMNVDAFramebuffer::reflip()', 1)[1].split('\n}', 1)[0]
+assert 'if (fFrontRaw10 && front != fSurf) nvrmHeadCscSwapRB(hr);' in reflip_fn, 'reflip must preserve raw l10r CSC'
 assert 'nvrmOffer10Bpc(gTenBit, gHdrOn, fHdrCapable) ? kIORangeBitsPerColorComponent10' in fb, 'the timing range must offer 10 bpc when the mode set can scan it (#30)'
 assert 'supportedBitsPerColorComponent = kIORangeBitsPerColorComponent8;' not in fb, 'the unconditional 8 bpc range is back'
 
@@ -73,11 +82,13 @@ assert fblog_outside_members(fb.replace('void NVRMNVDAFramebuffer::parseBootArgs
 # the EDID may arrive after the first publish: the range is published again then, since the HDR offer needs fHdrCapable
 take = fb[fb.index('void NVRMNVDAFramebuffer::takeEdid('):]
 assert 'if (fTimingCapsPublished) publishTimingCaps();' in take[:take.index('\n}\n')], 'takeEdid must republish the timing range'
-for need in ['q.flags & NVRM_VRAM_SCANOUT_30BIT', 'nv_iop_convert_row(dp, sp, w, srcFmt, dst30)', 'fmt != NV_IOP_FMT_RGHA']:
+for need in ['q.flags & NVRM_VRAM_SCANOUT_30BIT', 'nv_iop_convert_row(dp, sp, w, srcFmt, dst30)', 'fmt != NV_IOP_FMT_RGHA',
+             'NVRM_FLIP_FLAG_RAW_L10R', 'nvaccel_iop_l10r_flips']:
     assert need in acc, 'missing in NVAccel: ' + need
 for a in ['NVRMFB', 'NVRM', 'NMIntelFB']:
     assert 'NVRM_VRAM_SCANOUT_30BIT 0x1u' in (root / f'kexts/{a}/nvrm_vram_abi.h').read_text(), a
 assert filecmp.cmp(root / 'kexts/NVRMFB/nvrm_vram_abi.h', root / 'kexts/NVRM/nvrm_vram_abi.h', shallow=False)
+assert filecmp.cmp(root / 'kexts/NVRMFB/nvrm_gpuva_abi.h', root / 'kexts/NVRM/nvrm_gpuva_abi.h', shallow=False)
 fixture = r'''
 #include <cassert>
 #include <cstdio>

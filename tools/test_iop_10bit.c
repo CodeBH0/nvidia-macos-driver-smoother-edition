@@ -3,6 +3,8 @@
  * Control: with -DNV_IOP_NO_30BIT every conversion collapses to the 8-bit copy the driver did before, and the arms that
  * need a 10-bit scanout fail. */
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include "nv_iop_pixel.h"
 static int fails;
 #define ARM(name, cond) do { if (cond) printf("ok   %s\n", name); else { printf("FAIL %s\n", name); fails++; } } while (0)
@@ -51,6 +53,43 @@ int main(void)
         ARM("l10r row to an 8-bit scanout still narrows (login window)", nv_iop_convert_row(d, s + 1, 1, NV_IOP_FMT_L10R, 0) == 0 && d[0] == 0xffff8000u);
         ARM("an unknown source format is refused", nv_iop_convert_row(d, s, 1, 0x52474241u, 1) == -1);
         ARM("bytes per pixel: RGhA 8, others 4", NV_IOP_BYTES_PER_PIXEL(NV_IOP_FMT_RGHA) == 8 && NV_IOP_BYTES_PER_PIXEL(NV_IOP_FMT_L10R) == 4);
+    }
+    {
+        /* Exhaustive 64-bit pair-row verification across widths, odd tails, and both 4-byte / 8-byte alignments. */
+        static const unsigned widths[] = { 0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 63, 64, 65, 3199, 3200, 3201, 3839, 3840, 3841 };
+        const unsigned maxw = 3844;
+        unsigned *sbuf = (unsigned *)malloc((maxw + 4) * sizeof *sbuf);
+        unsigned *dbuf = (unsigned *)malloc((maxw + 4) * sizeof *dbuf);
+        unsigned *ref  = (unsigned *)malloc((maxw + 4) * sizeof *ref);
+        int ok = sbuf && dbuf && ref;
+        unsigned seed = 0x13579bdfu;
+        for (unsigned k = 0; ok && k < sizeof widths / sizeof widths[0]; k++) {
+            const unsigned px = widths[k];
+            for (unsigned align = 0; ok && align < 2; align++) {
+                unsigned *s = sbuf + align + 1;
+                unsigned *d = dbuf + align + 1;
+                for (unsigned i = 0; i < px; i++) {
+                    seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+                    s[i] = (i == 0) ? 0u : (i == 1) ? 0xffffffffu : (i == 2) ? 0x3ff003ffu : (i == 3) ? 0xff00ff00u : seed;
+                }
+                for (int mode = 0; ok && mode < 4; mode++) {
+                    const unsigned fmt = (mode & 1) ? NV_IOP_FMT_L10R : NV_IOP_FMT_BGRA;
+                    const int dst30 = (mode >> 1) & 1;
+                    for (unsigned i = 0; i < px; i++) {
+                        ref[i] = (fmt == NV_IOP_FMT_L10R)
+                            ? (dst30 ? nv_iop_l10r_to_x2b10g10r10(s[i]) : nv_iop_l10r_to_x8r8g8b8(s[i]))
+                            : (dst30 ? nv_iop_bgra_to_x2b10g10r10(s[i]) : s[i]);
+                    }
+                    d[-1] = 0xdeadbeefu;
+                    for (unsigned i = 0; i <= px + 1; i++) d[i] = 0xdeadbeefu;
+                    if (nv_iop_convert_row(d, s, px, fmt, dst30) != 0) ok = 0;
+                    if (d[-1] != 0xdeadbeefu || d[px] != 0xdeadbeefu || d[px + 1] != 0xdeadbeefu) ok = 0;
+                    if (px && memcmp(d, ref, px * sizeof *ref) != 0) ok = 0;
+                }
+            }
+        }
+        free(sbuf); free(dbuf); free(ref);
+        ARM("64-bit integer pair rows match scalar across all widths (0..3841) and alignments", ok);
     }
 #endif
     printf("%d failed\n", fails);

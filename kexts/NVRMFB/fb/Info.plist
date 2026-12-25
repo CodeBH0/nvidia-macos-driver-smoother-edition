@@ -59,6 +59,15 @@
 			<key>IOMatchCategory</key><string>IOFramebuffer</string>
 			<key>IOProbeScore</key><integer>25000</integer>
 		</dict>
+		<!-- Opt-in HDR10 desktop compat class: activates only when nvfb=1 nvfbhdr=1 nvfb10bit=1 nvfb30bitexp=1
+		     are all present (and nvfb6compat != 0). Keeps NVRMNVDAFramebuffer ancestry for NVAccel/NVRM/AGDC. -->
+		<key>NVRMFBHDR6</key>
+		<dict>
+			<key>CFBundleIdentifier</key><string>com.nullmoth.NVRMFB</string>
+			<key>IOClass</key><string>NVRMAMDCompatFramebuffer</string>
+			<key>IOProviderClass</key><string>NVRMDisplay</string>
+			<key>IOProbeScore</key><integer>1100</integer>
+		</dict>
 	</dict>
 </dict>
 </plist>

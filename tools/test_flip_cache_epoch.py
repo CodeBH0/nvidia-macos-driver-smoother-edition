@@ -46,7 +46,7 @@ static UInt64 readFlipEpoch() { return (UInt64)gFlipEpoch; }
 static void advanceFlipEpoch() { if (gFlipEpoch != kFlipEpochLimit) gFlipEpoch++; }
 
 struct NVFlipEntry { struct NvKmsKapiMemory *mem; struct NvKmsKapiSurface *surf;
-                     unsigned w, h, pitch; UInt64 epoch, cookie; struct NvKmsKapiMemory *pin; };
+                     unsigned w, h, pitch; unsigned fmt30; UInt64 epoch, cookie; struct NvKmsKapiMemory *pin; };
 struct FB {
     NVFlipEntry fFlipCache[16] = {};
     IOSimpleLock *fFlipCacheLock = nullptr;
@@ -54,7 +54,7 @@ struct FB {
     struct NvKmsKapiSurface *fSurf = nullptr;
     // Run the lifted lookup region exactly and return what it resolved the surface to.
     struct NvKmsKapiSurface *lookup(struct NvKmsKapiMemory *mem, UInt64 cookie,
-                                    unsigned pitch, unsigned w, unsigned h) {
+                                    unsigned pitch, unsigned w, unsigned h, unsigned fmt30 = 0) {
         struct NvKmsKapiSurface *surf = mem ? nullptr : fSurf;
         LOOKUP_REGION
         return surf;
@@ -65,15 +65,17 @@ static struct NvKmsKapiMemory *const M = (struct NvKmsKapiMemory *)0x1000; // re
 static struct NvKmsKapiSurface *const S_OLD = (struct NvKmsKapiSurface *)0xA000;
 
 static void seed(FB &fb) {
-    fb.fFlipCache[0] = { M, S_OLD, 1920, 1080, 7680, readFlipEpoch(), 7u, M };
+    fb.fFlipCache[0] = { M, S_OLD, 1920, 1080, 7680, 0u, readFlipEpoch(), 7u, M };
     fb.fFlipCacheN = 1;
 }
 int main() {
-    // Same epoch: a genuine cache hit still works (the fix must not break caching).
-    { FB fb; seed(fb); assert(fb.lookup(M, 7u, 7680, 1920, 1080) == S_OLD); }
+    // Same epoch and format: a genuine cache hit still works (the fix must not break caching).
+    { FB fb; seed(fb); assert(fb.lookup(M, 7u, 7680, 1920, 1080, 0u) == S_OLD); }
+    // Different format (8-bit vs 30-bit l10r): must not reuse the 8-bit surface descriptor.
+    { FB fb; seed(fb); assert(fb.lookup(M, 7u, 7680, 1920, 1080, 1u) == nullptr); }
     // After a free+realloc at the same address (epoch advanced), the stale surface must NOT be returned.
     { FB fb; seed(fb); advanceFlipEpoch();
-      struct NvKmsKapiSurface *got = fb.lookup(M, 7u, 7680, 1920, 1080);
+      struct NvKmsKapiSurface *got = fb.lookup(M, 7u, 7680, 1920, 1080, 0u);
       assert(got == nullptr && "stale surface scanned out across an epoch -- the strobe bug"); }
     printf("OK\n");
     return 0;
