@@ -1,6 +1,6 @@
 # 完整包安装与卸载
 
-`smoother-edition-3.4.1-full.tar.gz` 是完整发行包：以上游 NullMoth v3.4.1 完整包为底，替换本仓库优化的内核驱动、Metal 插件、翻译器、NVK 和 LLVM 运行库，保留其余全部随包组件。包内包含：
+`smoother-edition-3.4.1-r2-full.tar.gz` 是完整发行包：以上游 NullMoth v3.4.1 完整包为底，替换本仓库优化的内核驱动、Metal 插件、翻译器、NVK 和 LLVM 运行库，保留其余全部随包组件。包内包含：
 
 - 四个 NVIDIA kext：NVRM、NVRMFB、NVRMAGDC，以及按 macOS 版本选择的 NVAccel；若携带 `NMTrustList.plist` 模板，安装脚本会自动生成对应的 `NMTrustList.kext` 代码签名白名单；
 - macOS 26 上的 NMXAudio 音频驱动（只有检测到 HD Audio 控制器时才安装）；
@@ -25,7 +25,7 @@
 
 支持的构建目标为 x86_64 macOS 15 和 26。完成 1401 的 EFI 配置后，检查以下设置。
 
-- `boot-args` 包含 `nvfb=1 nvaccel=1 nvfbheads=4 -nvkmsnosmooth amfi_get_out_of_my_way=0x1 amfi=0x80 ipc_control_port_options=0`。
+- `boot-args` 包含 `nvfb=1 nvaccel=1 nvfbheads=4 -nvkmsnosmooth amfi_get_out_of_my_way=0x1 amfi=0x80 ipc_control_port_options=0`（如需开启 10-bit 色深与实验性 HDR10，可额外加入 `nvfb10bit=1 nvfbhdr=1 nvfb30bitexp=1`）。
 - `csr-active-config` 包含 `0x0A43`（OpenCore Data 示例 `430A0000`），`SecureBootModel` 为 `Disabled`。
 - 在 OpenCore 启用 Lilu 和 AMFIPass。驱动脚本会将四个 NVIDIA kext 装入系统辅助内核集合。
 - PC 上确认 BIOS 的 Above 4G Decoding 已启用、CSM 已关闭。使用 WhateverGreen 的机器按上游说明设置 `gfxrst=4`。具体硬件及 OpenCore 条件见 [NullMoth v3.4.1 安装说明](https://github.com/nullmoth/nvidia-macos-driver/blob/v3.4.1/README.md)。
@@ -35,7 +35,7 @@
 确认已清理旧驱动，且 OpenCore 菜单中的 1401 恢复入口仍在，再解压并安装完整包。
 
 ```sh
-tar -xzf smoother-edition-3.4.1-full.tar.gz
+tar -xzf smoother-edition-3.4.1-r2-full.tar.gz
 cd pkgroot
 shasum -a 256 --strict -c SHA256SUMS --quiet
 sudo ./install.sh

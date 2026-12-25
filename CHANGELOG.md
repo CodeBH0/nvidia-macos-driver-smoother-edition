@@ -1,5 +1,14 @@
 # 变更记录
 
+## Smoother Edition · v3.4.1-r2
+
+- **10-bit 色深与实验性 HDR10（opt-in）**：移植上游 PR #797 与 PR #799（Patch 2），在 `NVRMFB.kext` 与 `NVAccel.kext` 中新增 10-bit `'l10r'` 零拷贝异步直翻与 DisplayPort HDR10 协商，使用内核安全 64-bit 整型双像素转换（0 条 `xmm`/`ymm` 指令），通过启动参数 `nvfb10bit=1 nvfbhdr=1 nvfb30bitexp=1` 按需开启。
+- **macOS 26 Dock / 启动台 / 聚焦图标修复**：
+  - 合入上游 PR #757（`plugin/NVMTLObjects.m`）：render-target barrier 结束并恢复当前 Vulkan render pass，并在 Smoother 动态渲染路径强制走 `fullBarrier:YES`，修复 `App Store / Freeform / Photo Booth / Chess / Messages / Notes / Photos` 图标串图与条纹。
+  - 合入上游 PR #756（`plugin/NVMTLObjects.m`）：`newTiledTextureWithDescriptor:` 拷贝退路补全半浮点与 10-bit mipmap，修复聚焦搜索缩小图标空白。
+  - 合入 GeekAudio `5b75cd73fa`（`plugin/NVMTLEmbedded.m`）：embedded argument buffer 写入直连 IOSurface storage texture 时标记 `nvmtl_surf_dirty`，修复重启后启动台/Dock 图标变黑。
+- **已知保留项**：外接 HDR10 画面已确认点亮，但“照片”未加载完成显绿与快速切 HDR 照片卡死、以及 `Reminders.app` 图标三圆点残余条纹暂不在此版处理。
+
 ## Smoother Edition · v3.4.1
 
 - 同步上游 NullMoth v3.2–v3.4.1（`f2ca179`）的安全加固与稳定性修复：16 KiB escape 缓冲上限与短读检查、用户页 pin 配额统计、表面共享权限与客户端归属校验、Metal 翻译器/日志串行化加固、AGDC 锁统一与 `NMTrustList` 代码签名白名单支持。

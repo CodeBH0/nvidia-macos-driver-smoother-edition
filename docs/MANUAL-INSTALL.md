@@ -7,7 +7,7 @@
 ## 解压与备份
 
 ```sh
-tar -xzf smoother-edition-3.4.1.tar.gz
+tar -xzf smoother-edition-3.4.1-r2.tar.gz
 cd smoother-edition
 ```
 
@@ -45,7 +45,7 @@ sudo chmod 644 /Library/KernelCollections/AuxiliaryKernelExtensions.smoother.kc
 sudo mv -f /Library/KernelCollections/AuxiliaryKernelExtensions.smoother.kc /Library/KernelCollections/AuxiliaryKernelExtensions.kc
 ```
 
-若系统设置提示批准内核扩展，按提示处理。确认内核集合建立成功后重启。用 `kmutil showloaded --list-only` 和 `system_profiler SPDisplaysDataType` 检查。
+若系统设置提示批准内核扩展，按提示处理。确认内核集合建立成功后重启；若需要立即刷新 Dock 图标缓存，可清理 `/Library/Caches/com.apple.iconservices.store/*` 与 `"$(getconf DARWIN_USER_CACHE_DIR)/com.apple.iconservices"` 后重启 `Dock`。如需开启 10-bit 色深或实验性 HDR10，在 OpenCore `boot-args` 中加入 `nvfb10bit=1 nvfbhdr=1 nvfb30bitexp=1`。用 `kmutil showloaded --list-only` 和 `system_profiler SPDisplaysDataType` 检查。
 
 ## 恢复
 
